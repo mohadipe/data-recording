@@ -261,12 +261,12 @@ def test_extract_metrics_vaillant_ctlv3_and_hmu_payload():
 
     metrics = service.extract_metrics(payload)
     assert metrics.aussentemperatur == Decimal("12.188")
-    assert metrics.vorlauf_temp == Decimal("26.375")
+    assert metrics.vorlauf_temp == Decimal("29.0")  # Extracted from Status01 temp (same circuit as temp_1)
     assert metrics.ruecklauf_temp == Decimal("25.5")  # Extracted from Status01 temp_1 (fields)
     assert metrics.ertrag_heizen_kwh == Decimal("21396")
     assert metrics.ertrag_warmwasser_kwh == Decimal("1879")
-    assert metrics.ertrag_gesamt_kwh == Decimal("23238")
-    assert metrics.strom_gesamt_kwh == Decimal("9208")
+    assert metrics.ertrag_gesamt_kwh == Decimal("23275")  # 21396 + 1879 (continuity with historical rows)
+    assert metrics.strom_gesamt_kwh == Decimal("9299")  # 8309 + 990 (continuity with historical rows)
     assert metrics.strom_heizen_kwh == Decimal("8309")
     assert metrics.strom_warmwasser_kwh == Decimal("990")
     # COP = (21396 + 1879) / (8309 + 990) = 23275 / 9299 = 2.5029... -> 2.50
@@ -620,4 +620,186 @@ async def test_poll_and_save_default_timestamp(db_session: Session):
         assert saved.zeitstempel.minute == 0
         assert saved.zeitstempel.second == 0
         assert saved.zeitstempel.microsecond == 0
+
+
+def test_find_message_node_alias_priority_and_skips_empty_or_decodeerror():
+    """Tests strict alias priority order and skipping of empty/decodeerror nodes."""
+    service = EbusService()
+    payload = {
+        "ctlv3": {
+            "messages": {
+                "PrEnergySum": {
+                    "name": "PrEnergySum",
+                    "lastup": 1797253469,
+                    "decodeerror": "ERR: invalid position",
+                },
+                "SecondaryAlias": {
+                    "name": "SecondaryAlias",
+                    "lastup": 1798000000,
+                    "fields": {"value": {"value": 99}},
+                },
+                "PrimaryEmpty": {
+                    "name": "PrimaryEmpty",
+                    "lastup": 1798000000,
+                },
+                "PrimaryNullFields": {
+                    "name": "PrimaryNullFields",
+                    "lastup": 1798000000,
+                    "fields": None,
+                },
+                "PrimaryNullValues": {
+                    "name": "PrimaryNullValues",
+                    "lastup": 1798000000,
+                    "values": None,
+                },
+            }
+        },
+        "hmu": {
+            "messages": {
+                "TotalEnergyUsage": {
+                    "name": "TotalEnergyUsage",
+                    "lastup": 1798116072,
+                    "fields": {"value": {"value": 11278}},
+                }
+            }
+        },
+    }
+
+    # SecondaryAlias listed BEFORE PrimaryEmpty, yet priority skips empty/null nodes and picks SecondaryAlias
+    assert service._find_message_node(
+        payload, ["PrimaryEmpty", "PrimaryNullFields", "PrimaryNullValues", "SecondaryAlias"]
+    ) == {"name": "SecondaryAlias", "lastup": 1798000000, "fields": {"value": {"value": 99}}}
+
+    # decodeerror node ctlv3.PrEnergySum is skipped even if requested first
+    assert service._find_message_node(
+        payload, ["PrEnergySum", "TotalEnergyUsage"]
+    ) == {"name": "TotalEnergyUsage", "lastup": 1798116072, "fields": {"value": {"value": 11278}}}
+
+    # extract_metrics falls back cleanly to TotalEnergyUsage when component counters absent
+    metrics = service.extract_metrics(payload)
+    assert metrics.strom_gesamt_kwh == Decimal("11278")
+
+
+def test_solar_yield_total_zero_never_overrides_yield_total():
+    """Tests SolarYieldTotal=0 never overrides YieldTotal or causes 0 total yield."""
+    service = EbusService()
+    payload_with_both = {
+        "ctlv3": {
+            "messages": {
+                "SolarYieldTotal": {
+                    "name": "SolarYieldTotal",
+                    "lastup": 1797253472,
+                    "fields": {"value": {"value": 0}},
+                },
+                "YieldTotal": {
+                    "name": "YieldTotal",
+                    "lastup": 1798116054,
+                    "fields": {"value": {"value": 29560}},
+                },
+            }
+        }
+    }
+    metrics = service.extract_metrics(payload_with_both)
+    assert metrics.ertrag_gesamt_kwh == Decimal("29560")
+
+    payload_only_solar = {
+        "ctlv3": {
+            "messages": {
+                "SolarYieldTotal": {
+                    "name": "SolarYieldTotal",
+                    "lastup": 1797253472,
+                    "fields": {"value": {"value": 0}},
+                }
+            }
+        }
+    }
+    metrics_solar = service.extract_metrics(payload_only_solar)
+    assert metrics_solar.ertrag_gesamt_kwh is None
+
+
+def test_hc1_flow_temp_used_only_as_last_resort_fallback():
+    """Tests Hc1FlowTemp/Hc1ReturnTemp are never mixed with Status01 and only used as last resort."""
+    service = EbusService()
+    # With Status01 present, Hc1FlowTemp must NOT override Status01.temp
+    payload_with_status01 = {
+        "ctlv3": {
+            "messages": {
+                "Hc1FlowTemp": {
+                    "name": "Hc1FlowTemp",
+                    "lastup": 1798116051,
+                    "fields": {"value": {"value": 24.9375}},
+                }
+            }
+        },
+        "hmu": {
+            "messages": {
+                "Status01": {
+                    "name": "Status01",
+                    "lastup": 1798116085,
+                    "fields": {
+                        "temp": {"value": 34.0},
+                        "temp_1": {"value": 29.5},
+                    },
+                }
+            }
+        },
+    }
+    m1 = service.extract_metrics(payload_with_status01)
+    assert m1.vorlauf_temp == Decimal("34.0")
+    assert m1.ruecklauf_temp == Decimal("29.5")
+
+    # Without FlowTemp, Status01, or SensorData1, Hc1FlowTemp/Hc1ReturnTemp serve as last resort
+    payload_only_hc1 = {
+        "ctlv3": {
+            "messages": {
+                "Hc1FlowTemp": {
+                    "name": "Hc1FlowTemp",
+                    "lastup": 1798116051,
+                    "fields": {"value": {"value": 24.9375}},
+                },
+                "Hc1ReturnTemp": {
+                    "name": "Hc1ReturnTemp",
+                    "lastup": 1798116051,
+                    "fields": {"value": {"value": 22.5}},
+                },
+            }
+        }
+    }
+    m2 = service.extract_metrics(payload_only_hc1)
+    assert m2.vorlauf_temp == Decimal("24.9375")
+    assert m2.ruecklauf_temp == Decimal("22.5")
+
+
+def test_trigger_socket_reads_includes_compressor_util():
+    """Tests _trigger_socket_reads sends all 7 polling commands including CurrentCompressorUtil."""
+    service = EbusService()
+    sent_commands: list[bytes] = []
+
+    class FakeSocket:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def sendall(self, data: bytes) -> None:
+            sent_commands.append(data)
+
+        def recv(self, size: int) -> bytes:
+            return b"ok\n"
+
+    with patch("data_recorder.services.ebus_service.socket.create_connection", return_value=FakeSocket()) as mock_conn:
+        service._trigger_socket_reads("ebusd", port=8888, timeout=2.0)
+        mock_conn.assert_called_once_with(("ebusd", 8888), timeout=2.0)
+
+    assert len(sent_commands) == 7
+    assert sent_commands == [
+        b"read -p 1 -c hmu TotalEnergyUsage\n",
+        b"read -p 1 -c hmu YieldHc\n",
+        b"read -p 1 -c hmu YieldHwc\n",
+        b"read -p 1 -c hmu CurrentCompressorUtil\n",
+        b"read -p 1 -c ctlv3 YieldTotal\n",
+        b"read -p 1 -c ctlv3 PrEnergySumHc\n",
+        b"read -p 1 -c ctlv3 PrEnergySumHwc\n",
+    ]
 

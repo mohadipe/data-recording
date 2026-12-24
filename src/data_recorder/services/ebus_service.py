@@ -108,6 +108,23 @@ def _to_decimal(val: Any) -> Decimal | None:
     return None
 
 
+def _has_message_payload(node: Any) -> bool:
+    """Checks whether an ebusd message node carries an actual payload."""
+    if node is None:
+        return False
+    if isinstance(node, dict):
+        has_payload_key = any(k in node for k in ("value", "fields", "values"))
+        if "decodeerror" in node and not has_payload_key:
+            return False
+        if "lastup" in node and not has_payload_key:
+            return False
+        if "fields" in node and node["fields"] is None and "value" not in node and "values" not in node:
+            return False
+        if "values" in node and node["values"] is None and "value" not in node and "fields" not in node:
+            return False
+    return True
+
+
 def _extract_numeric_from_node(node: Any) -> Decimal | None:
     """Extracts a numeric Decimal from an ebusd JSON node.
 
@@ -194,23 +211,23 @@ class EbusService:
     def _find_message_node(
         self, data: dict[str, Any], aliases: list[str]
     ) -> Any | None:
-        """Finds a message node matching any alias (case-insensitive) across all circuits."""
-        lower_aliases = {alias.lower() for alias in aliases}
+        """Finds a message node strictly in alias priority order, skipping empty/error nodes."""
+        for alias in aliases:
+            target = alias.lower()
 
-        # Check top-level keys
-        for key, value in data.items():
-            if key.lower() in lower_aliases:
-                return value
+            # Check top-level keys
+            for key, value in data.items():
+                if key.lower() == target and _has_message_payload(value):
+                    return value
 
-        # Check circuits (e.g., hmu, ctlv3, broadcast, vr_71)
-        for circuit_name, circuit_data in data.items():
-            if isinstance(circuit_data, dict):
-                # Check circuit/messages
-                messages = circuit_data.get("messages", circuit_data)
-                if isinstance(messages, dict):
-                    for msg_name, msg_node in messages.items():
-                        if msg_name.lower() in lower_aliases:
-                            return msg_node
+            # Check circuits (e.g., hmu, ctlv3, broadcast, vr_71)
+            for circuit_data in data.values():
+                if isinstance(circuit_data, dict):
+                    messages = circuit_data.get("messages", circuit_data)
+                    if isinstance(messages, dict):
+                        for msg_name, msg_node in messages.items():
+                            if msg_name.lower() == target and _has_message_payload(msg_node):
+                                return msg_node
 
         return None
 
@@ -234,7 +251,7 @@ class EbusService:
             ],
         )
         yield_total_node = self._find_message_node(
-            data, ["YieldTotal", "SolarYieldTotal", "TotalYield"]
+            data, ["YieldTotal", "TotalYield"]
         )
 
         # 2. Heating breakdown
@@ -276,16 +293,13 @@ class EbusService:
                 "TestOutdoorTemp",
             ],
         )
-        flow_temp_node = self._find_message_node(
-            data, ["FlowTemp", "Hc1FlowTemp", "SystemFlowTemp"]
-        )
+        # Primary flow/return messages only; avoid mixing secondary Hc1FlowTemp with primary Status01.temp_1
+        flow_temp_node = self._find_message_node(data, ["FlowTemp"])
         return_temp_node = self._find_message_node(
-            data, ["ReturnTemp", "Hc1ReturnTemp", "ReturnTemperature"]
+            data, ["ReturnTemp", "ReturnTemperature"]
         )
 
         # Convert to Decimals
-        ertrag_gesamt = _extract_numeric_from_node(yield_total_node)
-        strom_gesamt = _extract_numeric_from_node(energy_total_node)
         ertrag_heizen = _extract_numeric_from_node(yield_heating_node)
         strom_heizen = _extract_numeric_from_node(energy_heating_node)
         ertrag_ww = _extract_numeric_from_node(yield_hw_node)
@@ -294,7 +308,7 @@ class EbusService:
         vorlauf_temp = _extract_numeric_from_node(flow_temp_node)
         ruecklauf_temp = _extract_numeric_from_node(return_temp_node)
 
-        # Fallback for Vorlauf / Rücklauf from Status01 message if available
+        # Fallback 1 for Vorlauf / Rücklauf from Status01 message (consistent primary circuit pair)
         if vorlauf_temp is None or ruecklauf_temp is None:
             status01_node = self._find_message_node(data, ["Status01"])
             if status01_node and isinstance(status01_node, dict):
@@ -309,7 +323,7 @@ class EbusService:
                     if ruecklauf_temp is None:
                         ruecklauf_temp = _extract_numeric_from_node(fields.get("temp_1"))
 
-        # Fallback for Vorlauf / Rücklauf from vr_71 SensorData1 if available
+        # Fallback 2 for Vorlauf / Rücklauf from vr_71 SensorData1 if available
         if vorlauf_temp is None or ruecklauf_temp is None:
             sensordata_node = self._find_message_node(data, ["SensorData1"])
             if sensordata_node and isinstance(sensordata_node, dict):
@@ -324,11 +338,27 @@ class EbusService:
                     if ruecklauf_temp is None:
                         ruecklauf_temp = _extract_numeric_from_node(fields.get("s2"))
 
-        # Fallback for total counters if component counters are available
-        if ertrag_gesamt is None and ertrag_heizen is not None and ertrag_ww is not None:
+        # Fallback 3 (last resort) for Vorlauf / Rücklauf from secondary circuit registers
+        if vorlauf_temp is None:
+            vorlauf_temp = _extract_numeric_from_node(
+                self._find_message_node(data, ["Hc1FlowTemp", "SystemFlowTemp"])
+            )
+        if ruecklauf_temp is None:
+            ruecklauf_temp = _extract_numeric_from_node(
+                self._find_message_node(data, ["Hc1ReturnTemp"])
+            )
+
+        # Prefer sum of component counters for continuity with historical rows;
+        # fall back to total counter registers only if components are unavailable.
+        if ertrag_heizen is not None and ertrag_ww is not None:
             ertrag_gesamt = ertrag_heizen + ertrag_ww
-        if strom_gesamt is None and strom_heizen is not None and strom_ww is not None:
+        else:
+            ertrag_gesamt = _extract_numeric_from_node(yield_total_node)
+
+        if strom_heizen is not None and strom_ww is not None:
             strom_gesamt = strom_heizen + strom_ww
+        else:
+            strom_gesamt = _extract_numeric_from_node(energy_total_node)
 
         # Calculate COP
         cop = calculate_cop(
@@ -363,6 +393,7 @@ class EbusService:
             b"read -p 1 -c hmu TotalEnergyUsage\n",
             b"read -p 1 -c hmu YieldHc\n",
             b"read -p 1 -c hmu YieldHwc\n",
+            b"read -p 1 -c hmu CurrentCompressorUtil\n",
             b"read -p 1 -c ctlv3 YieldTotal\n",
             b"read -p 1 -c ctlv3 PrEnergySumHc\n",
             b"read -p 1 -c ctlv3 PrEnergySumHwc\n",
