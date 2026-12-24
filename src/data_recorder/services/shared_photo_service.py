@@ -10,6 +10,7 @@ import datetime
 import io
 import json
 import logging
+import re
 import uuid
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -46,6 +47,18 @@ ALLOWED_MIME_TYPES = {
     "image/webp",
     "application/octet-stream",
 }
+
+RE_VALID_PHOTO_ID = re.compile(r"^[0-9a-f]{32}$")
+
+
+def _normalize_photo_id(photo_id: str | None) -> str | None:
+    """Validates and normalizes a shared photo ID (strictly 32 lowercase hex chars)."""
+    if not isinstance(photo_id, str):
+        return None
+    normalized = photo_id.strip().lower()
+    if not RE_VALID_PHOTO_ID.match(normalized):
+        return None
+    return normalized
 
 
 @dataclass
@@ -178,14 +191,17 @@ class SharedPhotoService:
 
     def get_shared_photo_meta(self, photo_id: str) -> SharedPhotoMetadata | None:
         """Loads metadata for a given photo ID if it exists."""
-        meta_path = self.storage_dir / f"{photo_id}.json"
-        if not meta_path.exists():
+        safe_id = _normalize_photo_id(photo_id)
+        if not safe_id:
+            return None
+        meta_path = self.storage_dir / f"{safe_id}.json"
+        if meta_path.resolve().parent != self.storage_dir.resolve() or not meta_path.exists():
             return None
         try:
             data = json.loads(meta_path.read_text(encoding="utf-8"))
             return SharedPhotoMetadata(**data)
         except Exception as exc:
-            logger.warning("Failed to read metadata for %s: %s", photo_id, exc)
+            logger.warning("Failed to read metadata for %s: %s", safe_id, exc)
             return None
 
     def get_shared_photo_bytes(
@@ -198,24 +214,28 @@ class SharedPhotoService:
         If prefer_preview is True and a JPEG preview exists (e.g. for HEIC),
         the JPEG preview is returned instead.
         """
-        meta = self.get_shared_photo_meta(photo_id)
+        safe_id = _normalize_photo_id(photo_id)
+        if not safe_id:
+            return None
+        meta = self.get_shared_photo_meta(safe_id)
         if not meta:
             return None
 
+        storage_root = self.storage_dir.resolve()
         if prefer_preview and meta.preview_filename:
-            preview_path = self.storage_dir / meta.preview_filename
-            if preview_path.exists():
+            preview_path = self.storage_dir / Path(meta.preview_filename).name
+            if preview_path.resolve().parent == storage_root and preview_path.exists():
                 return preview_path.read_bytes(), "image/jpeg"
 
         # Otherwise find original
         ext = Path(meta.original_filename).suffix.lower()
         if not ext:
             ext = ".heic" if meta.is_heic else ".jpg"
-        orig_path = self.storage_dir / f"{photo_id}{ext}"
-        if not orig_path.exists():
-            # Fallback search for any file matching photo_id
-            for p in self.storage_dir.glob(f"{photo_id}.*"):
-                if p.suffix != ".json":
+        orig_path = self.storage_dir / f"{safe_id}{ext}"
+        if orig_path.resolve().parent != storage_root or not orig_path.exists():
+            # Fallback search for any file matching validated safe_id
+            for p in self.storage_dir.glob(f"{safe_id}.*"):
+                if p.suffix != ".json" and p.resolve().parent == storage_root:
                     return p.read_bytes(), meta.content_type
             return None
 
@@ -223,19 +243,25 @@ class SharedPhotoService:
 
     def delete_shared_photo(self, photo_id: str) -> bool:
         """Removes the photo files and metadata from disk."""
-        meta = self.get_shared_photo_meta(photo_id)
+        safe_id = _normalize_photo_id(photo_id)
+        if not safe_id:
+            return False
+        meta = self.get_shared_photo_meta(safe_id)
         deleted = False
+        storage_root = self.storage_dir.resolve()
 
         if meta and meta.preview_filename:
-            preview_path = self.storage_dir / meta.preview_filename
-            if preview_path.exists():
+            preview_path = self.storage_dir / Path(meta.preview_filename).name
+            if preview_path.resolve().parent == storage_root and preview_path.exists():
                 try:
                     preview_path.unlink()
                 except OSError:
                     pass
 
-        # Delete any files starting with photo_id
-        for p in self.storage_dir.glob(f"{photo_id}*"):
+        # Delete any files starting with validated safe_id
+        for p in self.storage_dir.glob(f"{safe_id}*"):
+            if p.resolve().parent != storage_root:
+                continue
             try:
                 p.unlink()
                 deleted = True

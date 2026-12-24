@@ -17,7 +17,7 @@ from data_recorder.core.scheduler import (
 
 
 def test_init_scheduler_registers_hourly_job():
-    """Tests that scheduler initialization registers the ebus hourly job at minute 0."""
+    """Tests that scheduler initialization registers the ebus hourly job at minute 10."""
     scheduler = init_scheduler()
     assert isinstance(scheduler, AsyncIOScheduler)
 
@@ -28,9 +28,9 @@ def test_init_scheduler_registers_hourly_job():
     ebus_job = scheduler.get_job("ebus_hourly_poll")
     assert ebus_job is not None
     assert isinstance(ebus_job.trigger, CronTrigger)
-    # Check trigger fields (minute=0)
+    # Check trigger fields (minute=10 to capture post-midnight Vaillant counter rollover)
     minute_field = str(ebus_job.trigger.fields[ebus_job.trigger.FIELD_NAMES.index("minute")])
-    assert minute_field == "0"
+    assert minute_field == "10"
 
 
 def test_init_scheduler_registers_oil_price_weekly_job():

@@ -90,6 +90,10 @@ def categorize_transaction(
     text_lower = text.lower() if text else ""
 
     if betrag < Decimal("0"):
+        # Reinvested distributions are already recorded via the dividend credit
+        # in wkn_ertrag_datum and must not be double-counted as fresh capital.
+        if "wiederanlage" in text_lower:
+            return None, None
         # Sparplan or Purchase (Debit / negative amount)
         if any(kw in text_lower for kw in ["sparplan", "wertpapierkauf", "wertpapier-kauf"]):
             return "SPARPLAN", "SPARPLAN"

@@ -668,3 +668,17 @@ SELECT
     ) AS rendite_gesamt_prozent
 FROM portfolio_base;
 
+-- 2.3 Einzelaufstellung Dividenden und Erträge je Wertpapier
+CREATE OR REPLACE VIEW wertpapiere.view_portfolio_dividenden AS
+SELECT
+    er.id AS id,
+    er.datum AS datum,
+    e.id AS wkn_id,
+    e.wkn AS wkn,
+    e.name AS name,
+    e.depot AS depot,
+    er.typ AS typ,
+    er.betrag AS betrag
+FROM wertpapiere.wkn_ertrag_datum er
+JOIN wertpapiere.etf e ON er.wkn_id = e.id;
+

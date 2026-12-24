@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import logging
+import mimetypes
+import urllib.parse
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -19,6 +21,8 @@ import httpx
 from data_recorder.core.config import get_settings
 
 logger = logging.getLogger(__name__)
+
+IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".pdf")
 
 
 @dataclass
@@ -53,6 +57,104 @@ class PaperlessService:
         self.default_tag = settings.PAPERLESS_TAG
         self.default_document_type = settings.PAPERLESS_DOCUMENT_TYPE
         self._client = http_client
+        self._tag_id_cache: dict[str, int] = {}
+        self._doc_type_id_cache: dict[str, int] = {}
+
+    async def _resolve_entity_id(
+        self,
+        client: httpx.AsyncClient,
+        endpoint: str,
+        name_or_id: str,
+        headers: dict[str, str],
+        cache: dict[str, int],
+    ) -> int | None:
+        """Resolves a Paperless tag or document_type name to its numeric primary key.
+
+        Accepts numeric IDs directly. Otherwise performs a case-insensitive GET lookup
+        and falls back to creating the entity via POST if no match exists. Returns None
+        if resolution fails so raw strings are never sent to `post_document`.
+        """
+        clean_name = str(name_or_id).strip()
+        if not clean_name:
+            return None
+
+        if clean_name.isdigit():
+            return int(clean_name)
+
+        cache_key = clean_name.lower()
+        if cache_key in cache:
+            return cache[cache_key]
+
+        base_url = f"{self.api_url}/api/{endpoint}/"
+        lookup_url = f"{base_url}?name__iexact={urllib.parse.quote(clean_name)}"
+
+        try:
+            resp = await client.get(lookup_url, headers=headers, timeout=15.0)
+            if resp.status_code == 200:
+                data = resp.json()
+                results = data.get("results", []) if isinstance(data, dict) else []
+                if isinstance(results, list) and results:
+                    match = next(
+                        (
+                            item
+                            for item in results
+                            if isinstance(item, dict)
+                            and str(item.get("name", "")).strip().lower() == cache_key
+                            and isinstance(item.get("id"), int)
+                        ),
+                        None,
+                    )
+                    if match is None:
+                        match = next(
+                            (
+                                item
+                                for item in results
+                                if isinstance(item, dict) and isinstance(item.get("id"), int)
+                            ),
+                            None,
+                        )
+                    if match is not None:
+                        entity_id = int(match["id"])
+                        cache[cache_key] = entity_id
+                        return entity_id
+
+                # No matching entity found — attempt to create it
+                create_resp = await client.post(
+                    base_url,
+                    json={"name": clean_name},
+                    headers=headers,
+                    timeout=15.0,
+                )
+                if create_resp.status_code in (200, 201):
+                    created = create_resp.json()
+                    if isinstance(created, dict) and isinstance(created.get("id"), int):
+                        entity_id = int(created["id"])
+                        cache[cache_key] = entity_id
+                        return entity_id
+                logger.warning(
+                    "Could not create Paperless %s '%s': HTTP %s %s",
+                    endpoint,
+                    clean_name,
+                    create_resp.status_code,
+                    create_resp.text[:200],
+                )
+            else:
+                logger.warning(
+                    "Could not look up Paperless %s '%s': HTTP %s %s",
+                    endpoint,
+                    clean_name,
+                    resp.status_code,
+                    resp.text[:200],
+                )
+        except Exception as exc:
+            logger.warning(
+                "Error resolving Paperless %s '%s': %s",
+                endpoint,
+                clean_name,
+                exc,
+            )
+
+        return None
 
     async def upload_document(
         self,
@@ -63,23 +165,34 @@ class PaperlessService:
         tag: str | None = None,
         document_type: str | None = None,
         mime_type: str = "image/jpeg",
+        *,
+        archive_on_failure: bool = True,
     ) -> PaperlessUploadResult:
         """Uploads a receipt image to Paperless-ngx with metadata.
 
         If Paperless is unreachable, returns an error or is unconfigured, the file
-        is safely preserved in the local failed_uploads archive so that no data is lost.
+        is safely preserved in the local failed_uploads archive so that no data is lost
+        (unless `archive_on_failure=False`, used when retrying already archived files).
         """
+        selected_tag = tag if tag is not None else self.default_tag
+        selected_doc_type = (
+            document_type if document_type is not None else self.default_document_type
+        )
         metadata: dict[str, Any] = {
             "title": title,
             "created": created.isoformat() if created else None,
-            "tag": tag if tag is not None else self.default_tag,
-            "document_type": document_type if document_type is not None else self.default_document_type,
+            "tag": selected_tag,
+            "document_type": selected_doc_type,
         }
 
         if not self.api_url or not self.api_token:
             logger.warning("Paperless API URL or token not configured. Archiving receipt locally.")
             metadata["error"] = "Paperless API not configured"
-            archive_path = await self._archive_locally(file_content, filename, metadata)
+            archive_path = (
+                await self._archive_locally(file_content, filename, metadata)
+                if archive_on_failure
+                else None
+            )
             return PaperlessUploadResult(
                 success=False,
                 error="Paperless API not configured",
@@ -97,24 +210,38 @@ class PaperlessService:
         if created:
             form_data["created"] = created.isoformat()
 
-        selected_tag = tag if tag is not None else self.default_tag
-        if selected_tag:
-            form_data["tags"] = selected_tag
-
-        selected_doc_type = document_type if document_type is not None else self.default_document_type
-        if selected_doc_type:
-            form_data["document_type"] = selected_doc_type
-
         files = {
             "document": (filename, file_content, mime_type),
         }
 
         try:
+            async def _send(client: httpx.AsyncClient) -> httpx.Response:
+                if selected_tag:
+                    tag_id = await self._resolve_entity_id(
+                        client, "tags", selected_tag, headers, self._tag_id_cache
+                    )
+                    if tag_id is not None:
+                        form_data["tags"] = str(tag_id)
+                if selected_doc_type:
+                    doc_type_id = await self._resolve_entity_id(
+                        client,
+                        "document_types",
+                        selected_doc_type,
+                        headers,
+                        self._doc_type_id_cache,
+                    )
+                    if doc_type_id is not None:
+                        form_data["document_type"] = str(doc_type_id)
+
+                return await client.post(
+                    url, data=form_data, files=files, headers=headers, timeout=30.0
+                )
+
             if self._client is not None:
-                response = await self._client.post(url, data=form_data, files=files, headers=headers, timeout=10.0)
+                response = await _send(self._client)
             else:
-                async with httpx.AsyncClient(timeout=10.0) as client:
-                    response = await client.post(url, data=form_data, files=files, headers=headers)
+                async with httpx.AsyncClient(timeout=30.0) as client:
+                    response = await _send(client)
 
             if response.status_code in (200, 201, 202):
                 try:
@@ -136,12 +263,16 @@ class PaperlessService:
             else:
                 error_msg = f"HTTP {response.status_code}: {response.text}"
                 logger.warning(
-                    "Paperless upload failed for '%s' with %s. Archiving locally.",
+                    "Paperless upload failed for '%s' with %s.",
                     title,
                     error_msg,
                 )
                 metadata["error"] = error_msg
-                archive_path = await self._archive_locally(file_content, filename, metadata)
+                archive_path = (
+                    await self._archive_locally(file_content, filename, metadata)
+                    if archive_on_failure
+                    else None
+                )
                 return PaperlessUploadResult(
                     success=False,
                     status_code=response.status_code,
@@ -152,16 +283,118 @@ class PaperlessService:
         except (httpx.RequestError, Exception) as exc:
             error_msg = f"{type(exc).__name__}: {exc}"
             logger.warning(
-                "Paperless upload encountered connection/request error: %s. Archiving locally.",
+                "Paperless upload encountered connection/request error: %s.",
                 error_msg,
             )
             metadata["error"] = error_msg
-            archive_path = await self._archive_locally(file_content, filename, metadata)
+            archive_path = (
+                await self._archive_locally(file_content, filename, metadata)
+                if archive_on_failure
+                else None
+            )
             return PaperlessUploadResult(
                 success=False,
                 error=error_msg,
                 local_archive_path=archive_path,
             )
+
+    def _find_archived_file(self, meta_path: Path, meta: dict[str, Any]) -> Path | None:
+        """Finds the receipt file corresponding to an archived JSON metadata sidecar."""
+        orig_name = str(meta.get("original_filename") or "")
+        if orig_name:
+            orig_suffix = Path(orig_name).suffix
+            if orig_suffix:
+                candidate = meta_path.with_suffix(orig_suffix)
+                if candidate.exists():
+                    return candidate
+
+        for ext in IMAGE_EXTENSIONS:
+            for variant in (ext, ext.upper()):
+                candidate = meta_path.with_suffix(variant)
+                if candidate.exists():
+                    return candidate
+        return None
+
+    async def retry_failed_uploads(self) -> dict[str, Any]:
+        """Retries all archived receipts in `failed_uploads_dir`.
+
+        Removes both the receipt file and its `.json` metadata sidecar on success.
+        Never creates duplicate archive entries on failure.
+        """
+        summary: dict[str, Any] = {
+            "total": 0,
+            "uploaded": 0,
+            "failed": 0,
+            "results": [],
+        }
+        if not self.failed_uploads_dir.exists():
+            return summary
+
+        for meta_path in sorted(self.failed_uploads_dir.glob("*.json")):
+            summary["total"] += 1
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                summary["failed"] += 1
+                summary["results"].append(
+                    {"meta": meta_path.name, "success": False, "error": f"Invalid JSON: {exc}"}
+                )
+                continue
+
+            receipt_path = self._find_archived_file(meta_path, meta)
+            if receipt_path is None:
+                summary["failed"] += 1
+                summary["results"].append(
+                    {"meta": meta_path.name, "success": False, "error": "Receipt file not found"}
+                )
+                continue
+
+            created_dt: datetime | None = None
+            raw_created = meta.get("created")
+            if isinstance(raw_created, str) and raw_created.strip():
+                try:
+                    created_dt = datetime.fromisoformat(raw_created.strip())
+                except ValueError:
+                    created_dt = None
+
+            filename = str(meta.get("original_filename") or receipt_path.name)
+            title = str(meta.get("title") or receipt_path.stem)
+            mime_type, _ = mimetypes.guess_type(filename)
+            if not mime_type:
+                mime_type = "image/jpeg"
+
+            result = await self.upload_document(
+                file_content=receipt_path.read_bytes(),
+                filename=filename,
+                title=title,
+                created=created_dt,
+                tag=meta.get("tag"),
+                document_type=meta.get("document_type"),
+                mime_type=mime_type,
+                archive_on_failure=False,
+            )
+
+            if result.success:
+                try:
+                    receipt_path.unlink(missing_ok=True)
+                    meta_path.unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.warning("Could not delete archived pair %s: %s", meta_path.name, exc)
+                summary["uploaded"] += 1
+            else:
+                summary["failed"] += 1
+
+            summary["results"].append(
+                {
+                    "meta": meta_path.name,
+                    "title": title,
+                    "success": result.success,
+                    "task_uuid": result.task_uuid,
+                    "error": result.error,
+                }
+            )
+
+        return summary
 
     async def _archive_locally(
         self,
@@ -185,7 +418,9 @@ class PaperlessService:
                 "archived_at": datetime.now().isoformat(),
                 **metadata,
             }
-            meta_path.write_text(json.dumps(meta_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+            meta_path.write_text(
+                json.dumps(meta_payload, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
 
         logger.info("Meter reading receipt archived locally to %s", target_path)
         return target_path

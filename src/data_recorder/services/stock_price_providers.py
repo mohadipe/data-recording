@@ -158,9 +158,11 @@ class GettexProvider:
         if isin:
             candidates.append(isin.strip())
 
-        for cand in candidates:
+        for cand in _dedupe_candidates(candidates):
             try:
                 yf_ticker = yf.Ticker(cand)
+                if not _is_eur_currency(yf_ticker, cand):
+                    continue
                 hist = yf_ticker.history(period="5d")
                 if hist is None or hist.empty:
                     continue
@@ -241,9 +243,11 @@ class EixProvider:
         if isin:
             candidates.append(isin.strip())
 
-        for cand in candidates:
+        for cand in _dedupe_candidates(candidates):
             try:
                 yf_ticker = yf.Ticker(cand)
+                if not _is_eur_currency(yf_ticker, cand):
+                    continue
                 hist = yf_ticker.history(period="5d")
                 if hist is None or hist.empty:
                     continue
@@ -322,9 +326,11 @@ class XetraProvider:
                 candidates.append(f"{clean}.DE")
                 candidates.append(clean)
 
-        for cand in candidates:
+        for cand in _dedupe_candidates(candidates):
             try:
                 yf_ticker = yf.Ticker(cand)
+                if not _is_eur_currency(yf_ticker, cand):
+                    continue
                 hist = yf_ticker.history(period="5d")
                 if hist is None or hist.empty:
                     continue
@@ -399,6 +405,8 @@ class YahooFinanceProvider:
 
         try:
             yf_ticker = yf.Ticker(clean_ticker)
+            if not _is_eur_currency(yf_ticker, clean_ticker):
+                return None
             hist = yf_ticker.history(period="5d")
 
             if hist is None or hist.empty:
@@ -470,6 +478,47 @@ class YahooFinanceProvider:
         return await asyncio.to_thread(
             self.fetch_price_sync, wkn, isin, ticker, target_date
         )
+
+
+def _dedupe_candidates(candidates: list[str]) -> list[str]:
+    """Removes duplicate ticker candidates while preserving order."""
+    seen: set[str] = set()
+    result: list[str] = []
+    for cand in candidates:
+        cleaned = cand.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            result.append(cleaned)
+    return result
+
+
+def _is_eur_currency(yf_ticker: Any, candidate: str) -> bool:
+    """Validates that a Yahoo Finance ticker quotes in EUR when currency metadata is present.
+
+    If currency metadata is unavailable (or not a non-empty string, e.g. in unit test mocks),
+    returns True to avoid rejecting valid quotes lacking fast_info metadata.
+    """
+    try:
+        fast_info = getattr(yf_ticker, "fast_info", None)
+        currency: Any = None
+        if fast_info is not None:
+            if hasattr(fast_info, "get"):
+                currency = fast_info.get("currency")
+            else:
+                currency = getattr(fast_info, "currency", None)
+    except Exception:
+        return True
+
+    if isinstance(currency, str) and currency.strip():
+        cur_upper = currency.strip().upper()
+        if cur_upper != "EUR":
+            logger.warning(
+                "Überspringe Yahoo-Kandidat '%s': Währung '%s' != EUR",
+                candidate,
+                cur_upper,
+            )
+            return False
+    return True
 
 
 def pd_is_na(val: Any) -> bool:

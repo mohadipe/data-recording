@@ -370,7 +370,7 @@ async def update_zaehler(
 @router.post("/api/zaehler/{zaehler_id}/ausbau", summary="Decommission meter")
 async def decommission_zaehler(
     zaehler_id: int,
-    payload: ZaehlerAusbauRequest = ZaehlerAusbauRequest(),
+    payload: ZaehlerAusbauRequest | None = None,
     session: Session = Depends(get_db_session),
 ) -> dict[str, Any]:
     """Marks a meter as decommissioned by recording its removal date."""
@@ -381,7 +381,7 @@ async def decommission_zaehler(
             detail=f"Zähler mit ID {zaehler_id} nicht gefunden",
         )
 
-    zaehler.ausbau_dt = payload.ausbau_dt
+    zaehler.ausbau_dt = payload.ausbau_dt if payload is not None else datetime.date.today()
     session.commit()
     session.refresh(zaehler)
     today = datetime.date.today()

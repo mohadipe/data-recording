@@ -117,11 +117,13 @@ def init_scheduler() -> AsyncIOScheduler:
     if _scheduler is None:
         _scheduler = AsyncIOScheduler()
 
-    # Register ebus hourly job at minute 0 (every hour on the hour)
+    # Register ebus hourly job at minute 10 so the 00:00 reading captures the Vaillant
+    # midnight energy rollover (ctlv3.PrEnergySumHc/Hwc updates shortly after 00:00 local time);
+    # poll_and_save() truncates the stored timestamp back to minute=0, second=0.
     if _scheduler.get_job("ebus_hourly_poll") is None:
         _scheduler.add_job(
             ebus_hourly_poll_job,
-            trigger=CronTrigger(minute=0),
+            trigger=CronTrigger(minute=10),
             id="ebus_hourly_poll",
             name="Stündliches eBUS aroTHERM Polling",
             replace_existing=True,

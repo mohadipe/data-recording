@@ -166,3 +166,26 @@ def test_cleanup_old_photos(temp_service: SharedPhotoService, tmp_path: Path):
     # Verify fresh remains and old is deleted
     assert temp_service.get_shared_photo_meta(fresh_meta.id) is not None
     assert temp_service.get_shared_photo_meta(old_meta.id) is None
+
+
+@pytest.mark.parametrize(
+    "malicious_id",
+    ["../secret", "*", "abc*", "../../etc/passwd", "", "not-a-hex-id", "a" * 31],
+)
+def test_path_traversal_and_glob_injection_rejected(
+    temp_service: SharedPhotoService, tmp_path: Path, malicious_id: str
+):
+    """Verify invalid/malicious photo IDs cannot read or delete arbitrary files."""
+    sentinel = tmp_path / "abc_keep.txt"
+    sentinel.write_text("do not delete", encoding="utf-8")
+    outside = tmp_path.parent / "secret.json"
+    outside_existed = outside.exists()
+
+    assert temp_service.get_shared_photo_meta(malicious_id) is None
+    assert temp_service.get_shared_photo_bytes(malicious_id) is None
+    assert temp_service.delete_shared_photo(malicious_id) is False
+
+    assert sentinel.exists()
+    assert sentinel.read_text(encoding="utf-8") == "do not delete"
+    assert outside.exists() == outside_existed
+

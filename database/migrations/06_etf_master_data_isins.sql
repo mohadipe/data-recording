@@ -6,7 +6,7 @@ SET isin = 'IE00B8GKDB10', name = 'Vanguard FTSE All-World High Dividend Yield U
 WHERE wkn = 'A1T8FV';
 
 UPDATE wertpapiere.etf 
-SET isin = 'IE00BJ0KDQ92', name = 'Xtrackers MSCI World UCITS ETF 1C', ticker_yahoo = 'XMMA.DE' 
+SET isin = 'IE00BJ0KDQ92', name = 'Xtrackers MSCI World UCITS ETF 1C', ticker_yahoo = 'XDWD.DE' 
 WHERE wkn = 'A1XB5U';
 
 UPDATE wertpapiere.etf 
@@ -15,14 +15,14 @@ WHERE wkn = 'LYX0CA';
 
 UPDATE wertpapiere.etf 
 SET isin = 'IE00B3XXRP09', name = 'Vanguard S&P 500 UCITS ETF', ticker_yahoo = 'VUSA.DE' 
-WHERE wkn = 'A1XJ53';
+WHERE wkn = 'A1JX53';
 
 UPDATE wertpapiere.etf 
-SET isin = 'IE00BKM4GZ66', name = 'iShares Core MSCI Emerging Markets IMI UCITS ETF (Acc)', ticker_yahoo = 'EMIM.DE' 
+SET isin = 'IE00BM67HM91', name = 'Xtrackers MSCI World Energy UCITS ETF 1C', ticker_yahoo = 'XDW0.DE' 
 WHERE wkn = 'A113FF';
 
 UPDATE wertpapiere.etf 
-SET isin = 'IE00BKM4H312', name = 'iShares Core MSCI World UCITS ETF EUR Hedged (Acc)', ticker_yahoo = 'IWDE.DE' 
+SET isin = 'IE00BM67HK77', name = 'Xtrackers MSCI World Health Care UCITS ETF 1C', ticker_yahoo = 'XDWH.DE' 
 WHERE wkn = 'A113FD';
 
 UPDATE wertpapiere.etf 

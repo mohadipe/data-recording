@@ -398,3 +398,77 @@ def test_routing_by_handelsplatz_and_depot():
     providers_tg = service.get_providers_for_security(etf_consors)
     assert providers_tg[0].name == "tradegate"
 
+
+# ==============================================================================
+# 5. EUR CURRENCY GUARD REGRESSION TESTS
+# ==============================================================================
+
+
+def test_eix_provider_skips_usd_and_uses_eur_candidate():
+    """EixProvider must skip USD candidates and fall through to EUR or None."""
+    from data_recorder.services.stock_price_providers import EixProvider
+
+    provider = EixProvider()
+    dates = [datetime.date(2026, 12, 23)]
+    usd_df = _create_mock_history_df(dates, [183.32])
+    eur_df = _create_mock_history_df(dates, [170.36])
+
+    mock_usd = MagicMock()
+    mock_usd.fast_info = {"currency": "USD"}
+    mock_usd.history.return_value = usd_df
+
+    mock_eur = MagicMock()
+    mock_eur.fast_info = {"currency": "EUR"}
+    mock_eur.history.return_value = eur_df
+
+    def fake_ticker(sym: str):
+        if sym == "VWCE.DE":
+            return mock_eur
+        return mock_usd
+
+    with patch("yfinance.Ticker", side_effect=fake_ticker):
+        res = provider.fetch_price_sync(wkn="A2PKXG", isin="IE00BK5BQT80", ticker="VWCE.DE")
+        assert res is not None
+        price, quote_date, source = res
+        assert price == Decimal("170.36")
+        assert quote_date == datetime.date(2026, 12, 23)
+        assert source == "eix"
+
+
+def test_eix_provider_returns_none_when_only_usd_available():
+    """EixProvider returns None if only USD quotes are available so service falls back to Tradegate."""
+    from data_recorder.services.stock_price_providers import EixProvider
+
+    provider = EixProvider()
+    mock_usd = MagicMock()
+    mock_usd.fast_info = {"currency": "USD"}
+    mock_usd.history.return_value = _create_mock_history_df([datetime.date(2026, 12, 23)], [278.68])
+
+    with patch("yfinance.Ticker", return_value=mock_usd):
+        assert provider.fetch_price_sync(wkn="873567", isin="US1273871087") is None
+
+
+def test_other_yahoo_providers_reject_usd_and_accept_eur():
+    """GettexProvider, XetraProvider, and YahooFinanceProvider reject USD and accept EUR."""
+    from data_recorder.services.stock_price_providers import GettexProvider, XetraProvider
+
+    dates = [datetime.date(2026, 12, 23)]
+    df = _create_mock_history_df(dates, [100.0])
+
+    mock_usd = MagicMock()
+    mock_usd.fast_info = {"currency": "USD"}
+    mock_usd.history.return_value = df
+
+    mock_eur = MagicMock()
+    mock_eur.fast_info = {"currency": "EUR"}
+    mock_eur.history.return_value = df
+
+    for provider in (GettexProvider(), XetraProvider(), YahooFinanceProvider()):
+        with patch("yfinance.Ticker", return_value=mock_usd):
+            assert provider.fetch_price_sync(wkn="TEST", ticker="FOO.DE", isin="IE0000000001") is None
+        with patch("yfinance.Ticker", return_value=mock_eur):
+            res = provider.fetch_price_sync(wkn="TEST", ticker="FOO.DE", isin="IE0000000001")
+            assert res is not None
+            assert res[0] == Decimal("100.0")
+
+

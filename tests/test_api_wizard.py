@@ -432,3 +432,32 @@ def test_zaehler_lifecycle_crud(client: TestClient, test_db_session: Session):
     assert new_id in all_ids
 
 
+def test_decommission_zaehler_without_body_uses_dynamic_today(
+    client: TestClient, test_db_session: Session, monkeypatch
+):
+    """Verify POST /api/zaehler/{id}/ausbau without JSON body uses current date dynamically."""
+    zaehler = Zaehler(
+        id=99,
+        geraete_nr="TEST-DYN-DATE",
+        einbau_dt=datetime.date(2020, 1, 1),
+        ausbau_dt=datetime.date(2035, 12, 31),
+        typ="STROM",
+    )
+    test_db_session.add(zaehler)
+    test_db_session.commit()
+
+    fake_today = datetime.date(2027, 3, 15)
+
+    class FakeDate(datetime.date):
+        @classmethod
+        def today(cls):
+            return fake_today
+
+    monkeypatch.setattr("data_recorder.api.routes_wizard.datetime.date", FakeDate)
+
+    resp = client.post("/api/zaehler/99/ausbau")
+    assert resp.status_code == 200
+    assert resp.json()["zaehler"]["ausbau_dt"] == fake_today.isoformat()
+
+
+

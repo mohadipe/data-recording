@@ -203,6 +203,15 @@ class TestTransactionCategorization:
         )
         assert category is None
 
+    def test_wiederanlage_sparplan_ignored(self):
+        """Reinvested dividends ('Wiederanlage') must not be counted as fresh capital."""
+        category, typ = categorize_transaction(
+            "Effekten EREF+ KREF+NONREF SVWZ+SPARPLAN 0393813180001\nWiederanlage WKN: LYX0CA",
+            Decimal("-107.12"),
+        )
+        assert category is None
+        assert typ is None
+
     def test_categorize_consors_dividend_with_art_in_text(self):
         """Verify Cortal Consors dividend with art='Zinsen/Dividende' is recognized as DIVIDENDE."""
         category, typ = categorize_transaction(
@@ -485,4 +494,40 @@ class TestHibiscusScannerService:
         assert len(ertrag_entries) == 1
         assert ertrag_entries[0].wkn_id == 1  # A1T8FV
         assert ertrag_entries[0].betrag == Decimal("100.03")  # 97.78 + 2.25!
+
+    def test_scan_and_import_ignores_wiederanlage(
+        self, db_session: Session, sample_etfs: list[Etf]
+    ):
+        """Verify Hibiscus scanner ignores Consorsbank dividend reinvestments."""
+        service = HibiscusService()
+
+        konto = HibiscusKonto(
+            id=2,
+            kontonummer="0001234567",
+            iban="DE26760300800001234567",
+            bezeichnung="Kontokorrentkonto Privat",
+        )
+        u_reinvest = HibiscusUmsatz(
+            id=11126,
+            konto_id=2,
+            datum=datetime.date(2026, 12, 16),
+            valuta=datetime.date(2026, 12, 16),
+            betrag=Decimal("-107.12"),
+            art="Effekten",
+            zweck="EREF+ KREF+NONREF SVWZ+SPARPLAN 0393813180001",
+            zweck2="Wiederanlage WKN: LYX0CA M",
+        )
+        db_session.add_all([konto, u_reinvest])
+        db_session.commit()
+
+        result = service.scan_and_import(
+            session_wertpapiere=db_session,
+            session_hibiscus=db_session,
+        )
+
+        assert result.scanned_count == 1
+        assert result.imported_count == 0
+        assert result.sparplaene_count == 0
+        invest_entries = db_session.execute(select(WknInvestDatum)).scalars().all()
+        assert invest_entries == []
 

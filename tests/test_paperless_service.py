@@ -13,13 +13,21 @@ from data_recorder.services.paperless_service import (
 
 @pytest.mark.asyncio
 async def test_upload_document_success(tmp_path: Path):
-    captured_request = {}
+    captured_requests: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        captured_request["method"] = request.method
-        captured_request["url"] = str(request.url)
-        captured_request["headers"] = dict(request.headers)
-        captured_request["content"] = request.read()
+        captured_requests.append(
+            {
+                "method": request.method,
+                "url": str(request.url),
+                "headers": dict(request.headers),
+                "content": request.read(),
+            }
+        )
+        if request.method == "GET" and "/api/tags/" in str(request.url):
+            return httpx.Response(200, json={"results": [{"id": 17, "name": "Zaehlerbeleg"}]})
+        if request.method == "GET" and "/api/document_types/" in str(request.url):
+            return httpx.Response(200, json={"results": [{"id": 8, "name": "Zaehlerbeleg"}]})
         return httpx.Response(200, text='"7f098583-059a-4122-bc56-f0fca5c52c6f"')
 
     transport = httpx.MockTransport(handler)
@@ -47,11 +55,148 @@ async def test_upload_document_success(tmp_path: Path):
     assert result.task_uuid == "7f098583-059a-4122-bc56-f0fca5c52c6f"
     assert result.status_code == 200
     assert result.local_archive_path is None
-    assert captured_request["method"] == "POST"
-    assert captured_request["url"] == "http://paperless.nas:8000/api/documents/post_document/"
-    assert captured_request["headers"]["authorization"] == "Token my_test_token"
-    assert b"Zaehlerbeleg Strom 2026-09-01" in captured_request["content"]
-    assert b"2026-09-01T10:30:00" in captured_request["content"]
+
+    post_req = next(r for r in captured_requests if r["method"] == "POST")
+    assert post_req["url"] == "http://paperless.nas:8000/api/documents/post_document/"
+    assert post_req["headers"]["authorization"] == "Token my_test_token"
+    assert b"Zaehlerbeleg Strom 2026-09-01" in post_req["content"]
+    assert b"2026-09-01T10:30:00" in post_req["content"]
+    # Numeric primary keys must be sent instead of raw strings
+    assert b'name="tags"\r\n\r\n17\r\n' in post_req["content"]
+    assert b'name="document_type"\r\n\r\n8\r\n' in post_req["content"]
+    assert b'name="tags"\r\n\r\nZaehlerbeleg' not in post_req["content"]
+
+
+@pytest.mark.asyncio
+async def test_upload_document_creates_missing_tag_and_doc_type(tmp_path: Path):
+    calls: list[tuple[str, str]] = []
+    post_body = b""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal post_body
+        calls.append((request.method, request.url.path))
+        if request.method == "GET":
+            return httpx.Response(200, json={"results": []})
+        if request.url.path == "/api/tags/":
+            return httpx.Response(201, json={"id": 42, "name": "NewTag"})
+        if request.url.path == "/api/document_types/":
+            return httpx.Response(201, json={"id": 9, "name": "NewType"})
+        post_body = request.read()
+        return httpx.Response(200, text='"uuid-created"')
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    service = PaperlessService(
+        api_url="http://paperless.nas:8000",
+        api_token="tok",
+        failed_uploads_dir=tmp_path / "failed_uploads",
+        http_client=client,
+    )
+
+    result = await service.upload_document(
+        b"DATA", "img.jpg", "Title", tag="NewTag", document_type="NewType"
+    )
+    assert result.success is True
+    assert ("POST", "/api/tags/") in calls
+    assert ("POST", "/api/document_types/") in calls
+    assert b'name="tags"\r\n\r\n42\r\n' in post_body
+    assert b'name="document_type"\r\n\r\n9\r\n' in post_body
+
+
+@pytest.mark.asyncio
+async def test_upload_document_accepts_numeric_ids_without_get(tmp_path: Path):
+    get_called = False
+    post_body = b""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal get_called, post_body
+        if request.method == "GET":
+            get_called = True
+        post_body = request.read()
+        return httpx.Response(200, text='"uuid-numeric"')
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    service = PaperlessService(
+        api_url="http://paperless.nas:8000",
+        api_token="tok",
+        failed_uploads_dir=tmp_path / "failed_uploads",
+        http_client=client,
+    )
+
+    result = await service.upload_document(
+        b"DATA", "img.jpg", "Title", tag="17", document_type="8"
+    )
+    assert result.success is True
+    assert get_called is False
+    assert b'name="tags"\r\n\r\n17\r\n' in post_body
+    assert b'name="document_type"\r\n\r\n8\r\n' in post_body
+
+
+@pytest.mark.asyncio
+async def test_retry_failed_uploads_cleans_success_and_keeps_failure_without_duplicates(
+    tmp_path: Path,
+):
+    failed_dir = tmp_path / "failed_uploads"
+    failed_dir.mkdir()
+
+    # Receipt 1 (will succeed)
+    (failed_dir / "20261101_0001_ok.jpg").write_bytes(b"OK_IMG")
+    (failed_dir / "20261101_0001_ok.json").write_text(
+        json.dumps(
+            {
+                "original_filename": "ok.jpg",
+                "title": "OK Receipt",
+                "created": "2026-11-01T00:00:00",
+                "tag": "Zaehlerbeleg",
+                "document_type": "Zaehlerbeleg",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Receipt 2 (will fail with HTTP 500)
+    (failed_dir / "20261101_0002_fail.jpg").write_bytes(b"FAIL_IMG")
+    (failed_dir / "20261101_0002_fail.json").write_text(
+        json.dumps(
+            {
+                "original_filename": "fail.jpg",
+                "title": "FAIL Receipt",
+                "created": "2026-11-01T00:00:00",
+                "tag": "Zaehlerbeleg",
+                "document_type": "Zaehlerbeleg",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and "/api/tags/" in str(request.url):
+            return httpx.Response(200, json={"results": [{"id": 17, "name": "Zaehlerbeleg"}]})
+        if request.method == "GET" and "/api/document_types/" in str(request.url):
+            return httpx.Response(200, json={"results": [{"id": 8, "name": "Zaehlerbeleg"}]})
+        body = request.read()
+        if b"OK_IMG" in body:
+            return httpx.Response(200, text='"uuid-ok"')
+        return httpx.Response(500, text="Server Error")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    service = PaperlessService(
+        api_url="http://paperless.nas:8000",
+        api_token="tok",
+        failed_uploads_dir=failed_dir,
+        http_client=client,
+    )
+
+    summary = await service.retry_failed_uploads()
+    assert summary["total"] == 2
+    assert summary["uploaded"] == 1
+    assert summary["failed"] == 1
+
+    # Succeeded pair must be removed; failed pair remains without creating duplicates
+    assert not (failed_dir / "20261101_0001_ok.jpg").exists()
+    assert not (failed_dir / "20261101_0001_ok.json").exists()
+    assert (failed_dir / "20261101_0002_fail.jpg").exists()
+    assert (failed_dir / "20261101_0002_fail.json").exists()
+    assert len(list(failed_dir.glob("*.json"))) == 1
 
 
 @pytest.mark.asyncio
