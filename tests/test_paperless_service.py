@@ -1,11 +1,13 @@
 import json
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 import httpx
 import pytest
 
 from data_recorder.services.paperless_service import (
+    PaperlessDocument,
+    PaperlessDocumentSummary,
     PaperlessService,
     PaperlessUploadResult,
 )
@@ -329,3 +331,314 @@ async def test_archive_unique_filenames(tmp_path: Path):
     assert res2.local_archive_path.exists()
     assert res1.local_archive_path.read_bytes() == b"IMG_1"
     assert res2.local_archive_path.read_bytes() == b"IMG_2"
+
+
+@pytest.mark.asyncio
+async def test_search_documents_pagination_and_max_pages(tmp_path: Path):
+    requested_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        requested_urls.append(url)
+        assert request.headers.get("authorization") == "Token test-tok"
+
+        if "page=2" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "count": 3,
+                    "next": "/api/documents/?query=Abrechnung&created__date__gte=2026-09-30&page=3",
+                    "results": [
+                        {
+                            "id": 2,
+                            "title": "Abrechnung 2",
+                            "created": None,
+                            "tags": [10, "invalid", True],
+                        }
+                    ],
+                },
+            )
+        if "page=3" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "count": 3,
+                    "next": None,
+                    "results": [
+                        {
+                            "id": 3,
+                            "title": "Abrechnung 3",
+                            "created": "2026-10-05T12:30:00Z",
+                            "tags": [11],
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "count": 3,
+                "next": "http://paperless.nas:8000/api/documents/?query=Abrechnung&created__date__gte=2026-09-30&page=2",
+                "results": [
+                    {
+                        "id": 1,
+                        "title": "Abrechnung 1",
+                        "created": "2026-10-01T08:15:00+02:00",
+                        "tags": [5, 7],
+                    }
+                ],
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    service = PaperlessService(
+        api_url="http://paperless.nas:8000",
+        api_token="test-tok",
+        failed_uploads_dir=tmp_path / "failed",
+        http_client=client,
+    )
+
+    docs = await service.search_documents(
+        query="Abrechnung",
+        created_after=date(2026, 9, 30),
+    )
+    assert len(requested_urls) == 3
+    assert "query=Abrechnung" in requested_urls[0]
+    assert "created__date__gte=2026-09-30" in requested_urls[0]
+    assert len(docs) == 3
+    assert all(isinstance(d, PaperlessDocumentSummary) for d in docs)
+    assert docs[0].id == 1
+    assert docs[0].title == "Abrechnung 1"
+    assert docs[0].created == datetime.fromisoformat("2026-10-01T08:15:00+02:00")
+    assert docs[0].tags == [5, 7]
+    assert docs[1].id == 2
+    assert docs[1].created is None
+    assert docs[1].tags == [10]
+    assert docs[2].id == 3
+    assert docs[2].created == datetime.fromisoformat("2026-10-05T12:30:00+00:00")
+
+    # max_pages=2 must stop after exactly 2 requests even when `next` is non-null
+    requested_urls.clear()
+    docs_limited = await service.search_documents(
+        query="Abrechnung",
+        created_after=date(2026, 9, 30),
+        max_pages=2,
+    )
+    assert len(requested_urls) == 2
+    assert [d.id for d in docs_limited] == [1, 2]
+
+    # Self-referential/repeated `next` URL must stop cleanly without infinite loop
+    loop_calls: list[str] = []
+
+    def loop_handler(request: httpx.Request) -> httpx.Response:
+        loop_calls.append(str(request.url))
+        return httpx.Response(
+            200,
+            json={
+                "count": 1,
+                "next": str(request.url),
+                "results": [
+                    {
+                        "id": 99,
+                        "title": "Loop Doc",
+                        "created": "2026-10-01",
+                        "tags": [],
+                    }
+                ],
+            },
+        )
+
+    loop_client = httpx.AsyncClient(transport=httpx.MockTransport(loop_handler))
+    loop_service = PaperlessService(
+        api_url="http://paperless.nas:8000",
+        api_token="test-tok",
+        failed_uploads_dir=tmp_path / "failed",
+        http_client=loop_client,
+    )
+    loop_docs = await loop_service.search_documents(query="Loop", max_pages=5)
+    assert len(loop_calls) == 1
+    assert [d.id for d in loop_docs] == [99]
+
+
+@pytest.mark.asyncio
+async def test_search_documents_unconfigured_and_errors_zero_crash(tmp_path: Path):
+    unconfigured = PaperlessService(
+        api_url="",
+        api_token="",
+        failed_uploads_dir=tmp_path / "failed",
+    )
+    assert await unconfigured.search_documents("test") == []
+
+    def handler_500(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, text="Internal Server Error")
+
+    svc_500 = PaperlessService(
+        api_url="http://paperless.nas:8000",
+        api_token="tok",
+        failed_uploads_dir=tmp_path / "failed",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_500)),
+    )
+    assert await svc_500.search_documents("test") == []
+
+    def handler_conn(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("Connection refused")
+
+    svc_conn = PaperlessService(
+        api_url="http://paperless.nas:8000",
+        api_token="tok",
+        failed_uploads_dir=tmp_path / "failed",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_conn)),
+    )
+    assert await svc_conn.search_documents("test") == []
+
+
+@pytest.mark.asyncio
+async def test_get_document_success_and_errors(tmp_path: Path):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/documents/42/":
+            return httpx.Response(
+                200,
+                json={
+                    "id": 42,
+                    "title": "Wertpapierabrechnung",
+                    "content": "ISIN IE00B4L5Y983 Kauf 10 Stück",
+                    "created": "2026-10-12T09:00:00Z",
+                    "tags": [3, 8, "bad"],
+                },
+            )
+        if request.url.path == "/api/documents/404/":
+            return httpx.Response(404, text="Not found")
+        return httpx.Response(500, text="Server error")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    service = PaperlessService(
+        api_url="http://paperless.nas:8000",
+        api_token="tok",
+        failed_uploads_dir=tmp_path / "failed",
+        http_client=client,
+    )
+
+    doc = await service.get_document(42)
+    assert isinstance(doc, PaperlessDocument)
+    assert doc.id == 42
+    assert doc.title == "Wertpapierabrechnung"
+    assert doc.content == "ISIN IE00B4L5Y983 Kauf 10 Stück"
+    assert doc.created == datetime.fromisoformat("2026-10-12T09:00:00+00:00")
+    assert doc.tags == [3, 8]
+
+    assert await service.get_document(404) is None
+    assert await service.get_document(500) is None
+
+    def conn_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("offline")
+
+    svc_conn = PaperlessService(
+        api_url="http://paperless.nas:8000",
+        api_token="tok",
+        failed_uploads_dir=tmp_path / "failed",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(conn_handler)),
+    )
+    assert await svc_conn.get_document(42) is None
+
+    unconfigured = PaperlessService(
+        api_url="",
+        api_token="",
+        failed_uploads_dir=tmp_path / "failed",
+    )
+    assert await unconfigured.get_document(42) is None
+
+
+@pytest.mark.asyncio
+async def test_get_or_create_tag_existing_and_created(tmp_path: Path):
+    calls: list[tuple[str, str, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body_text = request.read().decode("utf-8") if request.method == "POST" else None
+        calls.append((request.method, str(request.url), body_text))
+        if request.method == "GET" and "ExistingTag" in str(request.url):
+            return httpx.Response(200, json={"results": [{"id": 15, "name": "ExistingTag"}]})
+        if request.method == "GET" and "DepotImportiert" in str(request.url):
+            return httpx.Response(200, json={"results": []})
+        if request.method == "POST" and request.url.path == "/api/tags/":
+            payload = json.loads(body_text or "{}")
+            assert payload == {"name": "DepotImportiert"}
+            return httpx.Response(201, json={"id": 23, "name": "DepotImportiert"})
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    service = PaperlessService(
+        api_url="http://paperless.nas:8000",
+        api_token="tok",
+        failed_uploads_dir=tmp_path / "failed",
+        http_client=client,
+    )
+
+    tag_id_1 = await service.get_or_create_tag("ExistingTag")
+    assert tag_id_1 == 15
+    assert len(calls) == 1
+    assert calls[0][0] == "GET"
+    assert "/api/tags/?name__iexact=ExistingTag" in calls[0][1]
+
+    # Cached: second call must make no HTTP request
+    tag_id_1_cached = await service.get_or_create_tag("ExistingTag")
+    assert tag_id_1_cached == 15
+    assert len(calls) == 1
+
+    # Missing tag must be created via POST /api/tags/
+    tag_id_2 = await service.get_or_create_tag("DepotImportiert")
+    assert tag_id_2 == 23
+    assert len(calls) == 3
+    assert calls[1][0] == "GET"
+    assert calls[2][0] == "POST"
+    assert json.loads(calls[2][2] or "{}") == {"name": "DepotImportiert"}
+
+
+@pytest.mark.asyncio
+async def test_add_tag_to_document_preserves_existing_and_noop(tmp_path: Path):
+    patch_calls: list[tuple[str, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "PATCH"
+        patch_calls.append((request.url.path, json.loads(request.read().decode("utf-8"))))
+        return httpx.Response(200, json={"id": 42, "tags": [1, 5, 23]})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    service = PaperlessService(
+        api_url="http://paperless.nas:8000",
+        api_token="tok",
+        failed_uploads_dir=tmp_path / "failed",
+        http_client=client,
+    )
+
+    # No-op when tag_id already present
+    assert await service.add_tag_to_document(42, [5, 1, 23], 23) is True
+    assert patch_calls == []
+
+    # Adds new tag preserving and sorting unique existing tags
+    assert await service.add_tag_to_document(42, [5, 1, 5], 23) is True
+    assert patch_calls == [("/api/documents/42/", {"tags": [1, 5, 23]})]
+
+
+@pytest.mark.asyncio
+async def test_add_tag_to_document_error_zero_crash(tmp_path: Path):
+    def handler_500(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, text="Server Error")
+
+    svc_500 = PaperlessService(
+        api_url="http://paperless.nas:8000",
+        api_token="tok",
+        failed_uploads_dir=tmp_path / "failed",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_500)),
+    )
+    assert await svc_500.add_tag_to_document(42, [1], 23) is False
+
+    def handler_conn(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("Connection failed")
+
+    svc_conn = PaperlessService(
+        api_url="http://paperless.nas:8000",
+        api_token="tok",
+        failed_uploads_dir=tmp_path / "failed",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_conn)),
+    )
+    assert await svc_conn.add_tag_to_document(42, [1], 23) is False
