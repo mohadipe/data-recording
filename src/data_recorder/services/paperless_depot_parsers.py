@@ -287,12 +287,20 @@ def _extract_scalable_booking_date(content: str, start: int, floor: int) -> date
     prefix = content[floor:start]
     if not prefix:
         return None
-    # Keep the current line prefix plus up to 2 preceding non-empty lines that
-    # do not look like share/ISIN details from a previous booking.
     raw_lines = prefix.splitlines()
-    kept_lines: list[str] = []
     if raw_lines and not prefix.endswith(("\n", "\r")):
-        kept_lines.append(raw_lines.pop())
+        current_line_dates = _DATE_RE.findall(raw_lines.pop())
+        if current_line_dates:
+            # When both Buchungsdatum and Wertstellung are present, take Buchungsdatum.
+            chosen = (
+                current_line_dates[-2]
+                if len(current_line_dates) >= 2
+                else current_line_dates[-1]
+            )
+            return _parse_german_date(chosen)
+
+    # Only fall back to preceding lines when the current line prefix has no date.
+    kept_lines: list[str] = []
     for line in reversed(raw_lines):
         stripped = line.strip()
         if not stripped:
@@ -300,13 +308,12 @@ def _extract_scalable_booking_date(content: str, start: int, floor: int) -> date
         if "stk." in stripped.lower() or _ISIN_RE.search(stripped):
             break
         kept_lines.append(stripped)
-        if len(kept_lines) >= 3:
+        if len(kept_lines) >= 2:
             break
     window = " ".join(reversed(kept_lines))
     dates = _DATE_RE.findall(window)
     if not dates:
         return None
-    # When both Buchungsdatum and Wertstellung are present, take Buchungsdatum.
     chosen = dates[-2] if len(dates) >= 2 else dates[-1]
     return _parse_german_date(chosen)
 

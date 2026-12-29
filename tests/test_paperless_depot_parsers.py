@@ -313,6 +313,30 @@ def test_parse_scalable_kontoauszug_excludes_tagesgeld() -> None:
     assert parse_scalable_kontoauszug(SCALABLE_TAGESGELD_FIXTURE, doc_id=303) == []
 
 
+def test_parse_scalable_kontoauszug_single_date_after_zeitraum_and_lastschrift() -> None:
+    content = """
+Scalable Capital
+Kontoauszug Broker
+Zeitraum: 01.10.2026 - 31.10.2026
+02.10.2026  Kauf eines Finanzinstruments  -150,00 EUR
+
+8,269018 Stk. Muster ETF
+(IE00BK5BQT80)
+01.10.2026  01.10.2026  Lastschrift  +200,00 EUR
+05.10.2026  Kauf eines Finanzinstruments  -100,00 EUR
+
+5,512678 Stk. Muster ETF
+(IE00BK5BQT80)
+""".strip()
+
+    txs = parse_scalable_kontoauszug(content, doc_id=304)
+    assert len(txs) == 2
+    assert txs[0].datum == date(2026, 10, 2)
+    assert txs[0].entry_key == "scalable_tx:2026-10-02:IE00BK5BQT80:+:8.269018:150.00:1"
+    assert txs[1].datum == date(2026, 10, 5)
+    assert txs[1].entry_key == "scalable_tx:2026-10-05:IE00BK5BQT80:+:5.512678:100.00:2"
+
+
 def test_parse_scalable_depotauszug_english_decimals() -> None:
     entries = parse_scalable_depotauszug(SCALABLE_DEPOTAUSZUG_FIXTURE, doc_id=401)
     assert len(entries) == 2
