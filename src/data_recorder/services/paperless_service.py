@@ -12,7 +12,7 @@ import logging
 import mimetypes
 import urllib.parse
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +37,49 @@ class PaperlessUploadResult:
     status_code: int | None = None
 
 
+@dataclass
+class PaperlessDocumentSummary:
+    """Lightweight document metadata returned by Paperless-ngx search."""
+
+    id: int
+    title: str
+    created: datetime | None
+    tags: list[int]
+
+
+@dataclass
+class PaperlessDocument:
+    """Full document record returned by Paperless-ngx detail endpoint."""
+
+    id: int
+    title: str
+    content: str
+    created: datetime | None
+    tags: list[int]
+
+
+def _parse_paperless_datetime(raw: Any) -> datetime | None:
+    """Parses an ISO datetime/date string from Paperless-ngx into a datetime."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if cleaned.endswith("Z"):
+        cleaned = f"{cleaned[:-1]}+00:00"
+    try:
+        return datetime.fromisoformat(cleaned)
+    except ValueError:
+        return None
+
+
+def _parse_tag_ids(raw: Any) -> list[int]:
+    """Extracts integer tag primary keys from a Paperless-ngx tag list."""
+    if not isinstance(raw, list):
+        return []
+    return [item for item in raw if isinstance(item, int) and not isinstance(item, bool)]
+
+
 class PaperlessService:
     """Asynchronous client for uploading meter reading documents to Paperless-ngx."""
 
@@ -56,9 +99,18 @@ class PaperlessService:
         )
         self.default_tag = settings.PAPERLESS_TAG
         self.default_document_type = settings.PAPERLESS_DOCUMENT_TYPE
+        self.default_search_max_pages = settings.PAPERLESS_SEARCH_MAX_PAGES
         self._client = http_client
         self._tag_id_cache: dict[str, int] = {}
         self._doc_type_id_cache: dict[str, int] = {}
+
+    def _auth_headers(self) -> dict[str, str]:
+        """Builds authorization headers for Paperless-ngx API requests."""
+        return {"Authorization": f"Token {self.api_token}"}
+
+    def _is_configured(self) -> bool:
+        """Returns True if both API URL and API token are configured."""
+        return bool(self.api_url and self.api_token)
 
     async def _resolve_entity_id(
         self,
@@ -424,3 +476,226 @@ class PaperlessService:
 
         logger.info("Meter reading receipt archived locally to %s", target_path)
         return target_path
+
+    async def search_documents(
+        self,
+        query: str,
+        created_after: date | None = None,
+        max_pages: int | None = None,
+    ) -> list[PaperlessDocumentSummary]:
+        """Searches Paperless-ngx documents with pagination and loop protection.
+
+        Returns an empty list if unconfigured or on network/HTTP/JSON errors.
+        """
+        if not self._is_configured():
+            logger.warning("Paperless API URL or token not configured; search skipped.")
+            return []
+
+        effective_max_pages = (
+            max_pages if max_pages is not None else self.default_search_max_pages
+        )
+        if effective_max_pages <= 0:
+            return []
+
+        params: dict[str, str] = {"query": query}
+        if created_after is not None:
+            params["created__date__gte"] = created_after.isoformat()
+
+        headers = self._auth_headers()
+        next_url: str | None = f"{self.api_url}/api/documents/?{urllib.parse.urlencode(params)}"
+        seen_urls: set[str] = set()
+        pages_fetched = 0
+        summaries: list[PaperlessDocumentSummary] = []
+
+        async def _fetch_all(client: httpx.AsyncClient) -> None:
+            nonlocal next_url, pages_fetched
+            while next_url and pages_fetched < effective_max_pages:
+                if next_url in seen_urls:
+                    break
+                seen_urls.add(next_url)
+                pages_fetched += 1
+
+                response = await client.get(next_url, headers=headers, timeout=30.0)
+                if response.status_code != 200:
+                    logger.warning(
+                        "Paperless search failed for query '%s' (page %d): HTTP %s %s",
+                        query,
+                        pages_fetched,
+                        response.status_code,
+                        response.text[:200],
+                    )
+                    break
+
+                data = response.json()
+                if not isinstance(data, dict):
+                    logger.warning(
+                        "Unexpected Paperless search JSON payload type: %s",
+                        type(data).__name__,
+                    )
+                    break
+
+                results = data.get("results")
+                if not isinstance(results, list):
+                    logger.warning(
+                        "Unexpected Paperless search 'results' field type: %s",
+                        type(results).__name__,
+                    )
+                    break
+
+                for item in results:
+                    if not isinstance(item, dict):
+                        continue
+                    doc_id = item.get("id")
+                    if not isinstance(doc_id, int) or isinstance(doc_id, bool):
+                        continue
+                    summaries.append(
+                        PaperlessDocumentSummary(
+                            id=doc_id,
+                            title=str(item.get("title") or ""),
+                            created=_parse_paperless_datetime(item.get("created")),
+                            tags=_parse_tag_ids(item.get("tags")),
+                        )
+                    )
+
+                raw_next = data.get("next")
+                if isinstance(raw_next, str) and raw_next.strip():
+                    resolved_next = urllib.parse.urljoin(f"{self.api_url}/", raw_next.strip())
+                    next_url = None if resolved_next in seen_urls else resolved_next
+                else:
+                    next_url = None
+
+        try:
+            if self._client is not None:
+                await _fetch_all(self._client)
+            else:
+                async with httpx.AsyncClient(timeout=30.0) as client:
+                    await _fetch_all(client)
+        except (httpx.RequestError, Exception) as exc:
+            logger.warning(
+                "Error searching Paperless documents for query '%s': %s",
+                query,
+                exc,
+            )
+
+        return summaries
+
+    async def get_document(self, doc_id: int) -> PaperlessDocument | None:
+        """Fetches full metadata and OCR content for a single Paperless-ngx document."""
+        if not self._is_configured():
+            logger.warning("Paperless API URL or token not configured; get_document skipped.")
+            return None
+
+        url = f"{self.api_url}/api/documents/{doc_id}/"
+        headers = self._auth_headers()
+
+        try:
+            if self._client is not None:
+                response = await self._client.get(url, headers=headers, timeout=15.0)
+            else:
+                async with httpx.AsyncClient(timeout=15.0) as client:
+                    response = await client.get(url, headers=headers, timeout=15.0)
+
+            if response.status_code != 200:
+                logger.warning(
+                    "Paperless get_document(%d) failed: HTTP %s %s",
+                    doc_id,
+                    response.status_code,
+                    response.text[:200],
+                )
+                return None
+
+            data = response.json()
+            if not isinstance(data, dict):
+                logger.warning(
+                    "Unexpected Paperless document JSON payload for id %d: %s",
+                    doc_id,
+                    type(data).__name__,
+                )
+                return None
+
+            raw_id = data.get("id")
+            if not isinstance(raw_id, int) or isinstance(raw_id, bool):
+                logger.warning(
+                    "Paperless document payload for id %d missing valid integer 'id'.",
+                    doc_id,
+                )
+                return None
+
+            return PaperlessDocument(
+                id=raw_id,
+                title=str(data.get("title") or ""),
+                content=str(data.get("content") or ""),
+                created=_parse_paperless_datetime(data.get("created")),
+                tags=_parse_tag_ids(data.get("tags")),
+            )
+        except (httpx.RequestError, Exception) as exc:
+            logger.warning("Error fetching Paperless document %d: %s", doc_id, exc)
+            return None
+
+    async def get_or_create_tag(self, name: str) -> int | None:
+        """Resolves a tag name to its Paperless-ngx primary key, creating it if missing."""
+        if not self._is_configured():
+            logger.warning("Paperless API URL or token not configured; get_or_create_tag skipped.")
+            return None
+
+        headers = self._auth_headers()
+        if self._client is not None:
+            return await self._resolve_entity_id(
+                self._client, "tags", name, headers, self._tag_id_cache
+            )
+
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            return await self._resolve_entity_id(
+                client, "tags", name, headers, self._tag_id_cache
+            )
+
+    async def add_tag_to_document(
+        self,
+        doc_id: int,
+        existing_tags: list[int],
+        tag_id: int,
+    ) -> bool:
+        """Adds `tag_id` to a document while preserving all existing tags.
+
+        Returns True without issuing an HTTP request when `tag_id` is already present.
+        Returns False on errors without raising.
+        """
+        if tag_id in existing_tags:
+            return True
+
+        if not self._is_configured():
+            logger.warning(
+                "Paperless API URL or token not configured; add_tag_to_document skipped."
+            )
+            return False
+
+        url = f"{self.api_url}/api/documents/{doc_id}/"
+        headers = self._auth_headers()
+        payload = {"tags": sorted(set(existing_tags) | {tag_id})}
+
+        try:
+            if self._client is not None:
+                response = await self._client.patch(url, json=payload, headers=headers, timeout=15.0)
+            else:
+                async with httpx.AsyncClient(timeout=15.0) as client:
+                    response = await client.patch(url, json=payload, headers=headers, timeout=15.0)
+
+            if 200 <= response.status_code < 300:
+                return True
+
+            logger.warning(
+                "Paperless add_tag_to_document(%d, %d) failed: HTTP %s %s",
+                doc_id,
+                tag_id,
+                response.status_code,
+                response.text[:200],
+            )
+            return False
+        except (httpx.RequestError, Exception) as exc:
+            logger.warning(
+                "Error adding tag %d to Paperless document %d: %s",
+                tag_id,
+                doc_id,
+                exc,
+            )
+            return False

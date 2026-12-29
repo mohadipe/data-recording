@@ -197,7 +197,8 @@ class WknBestandDatum(Base):
         index=True,
     )
     datum: Mapped[datetime.date] = mapped_column(Date, nullable=False, index=True)
-    anteile: Mapped[Decimal] = mapped_column(Numeric(12, 4), nullable=False)
+    anteile: Mapped[Decimal] = mapped_column(Numeric(14, 6), nullable=False)
+    quelle: Mapped[str] = mapped_column(String(30), nullable=False, default="manual")
     erfasst_am: Mapped[datetime.datetime] = mapped_column(
         DateTime,
         nullable=False,
@@ -207,7 +208,10 @@ class WknBestandDatum(Base):
     etf: Mapped[Etf] = relationship("Etf", back_populates="bestand_daten")
 
     def __repr__(self) -> str:
-        return f"<WknBestandDatum(id={self.id}, wkn_id={self.wkn_id}, datum={self.datum}, anteile={self.anteile})>"
+        return (
+            f"<WknBestandDatum(id={self.id}, wkn_id={self.wkn_id}, "
+            f"datum={self.datum}, anteile={self.anteile}, quelle='{self.quelle}')>"
+        )
 
 
 class HibiscusImportLog(Base):
@@ -245,4 +249,52 @@ class HibiscusImportLog(Base):
         return (
             f"<HibiscusImportLog(id={self.id}, umsatz_id={self.hibiscus_umsatz_id}, "
             f"wkn_id={self.wkn_id}, typ='{self.typ}', datum={self.datum}, betrag={self.betrag})>"
+        )
+
+
+class PaperlessImportLog(Base):
+    """Tracking-Tabelle für verarbeitete Paperless-Depotdokumente zur Sicherstellung der Idempotenz."""
+
+    __tablename__ = "paperless_import_log"
+    __table_args__: ClassVar[tuple[Any, ...]] = (
+        UniqueConstraint(
+            "paperless_doc_id",
+            "entry_key",
+            name="uq_paperless_import_doc_entry",
+        ),
+        {"schema": "wertpapiere"},
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    paperless_doc_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    entry_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    doc_type: Mapped[str] = mapped_column(String(50), nullable=False)
+    wkn_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey("wertpapiere.etf.id"),
+        nullable=True,
+        index=True,
+    )
+    identifier: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    datum: Mapped[datetime.date] = mapped_column(Date, nullable=False, index=True)
+    delta_anteile: Mapped[Decimal | None] = mapped_column(Numeric(14, 6), nullable=True)
+    bestand_anteile: Mapped[Decimal | None] = mapped_column(
+        Numeric(14, 6), nullable=True
+    )
+    invest_betrag: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), nullable=True)
+    status: Mapped[str] = mapped_column(String(30), nullable=False)
+    hinweis: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    imported_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime,
+        nullable=False,
+        default=lambda: datetime.datetime.now(datetime.timezone.utc),
+    )
+
+    etf: Mapped[Etf | None] = relationship("Etf")
+
+    def __repr__(self) -> str:
+        return (
+            f"<PaperlessImportLog(id={self.id}, doc_id={self.paperless_doc_id}, "
+            f"entry_key='{self.entry_key}', doc_type='{self.doc_type}', "
+            f"wkn_id={self.wkn_id}, datum={self.datum}, status='{self.status}')>"
         )
