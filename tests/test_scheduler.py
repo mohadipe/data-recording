@@ -10,6 +10,7 @@ from data_recorder.core.scheduler import (
     hibiscus_daily_poll_job,
     init_scheduler,
     oil_price_weekly_poll_job,
+    paperless_depot_daily_poll_job,
     shutdown_scheduler,
     start_scheduler,
     stock_price_daily_poll_job,
@@ -89,6 +90,23 @@ def test_init_scheduler_registers_hibiscus_daily_job():
     )
     assert hour_field == "6"
     assert minute_field == "0"
+
+
+def test_init_scheduler_registers_paperless_depot_daily_job():
+    """Tests that scheduler initialization registers the Paperless depot daily scanner job for 06:30."""
+    scheduler = init_scheduler()
+    jobs = scheduler.get_jobs()
+    job_ids = [j.id for j in jobs]
+    assert "paperless_depot_daily_poll" in job_ids
+
+    depot_job = scheduler.get_job("paperless_depot_daily_poll")
+    assert depot_job is not None
+    assert isinstance(depot_job.trigger, CronTrigger)
+    hour_field = str(depot_job.trigger.fields[depot_job.trigger.FIELD_NAMES.index("hour")])
+    minute_field = str(depot_job.trigger.fields[depot_job.trigger.FIELD_NAMES.index("minute")])
+    assert hour_field == "6"
+    assert minute_field == "30"
+    assert depot_job.misfire_grace_time == 3600
 
 
 @pytest.mark.asyncio
@@ -241,6 +259,40 @@ async def test_hibiscus_daily_poll_job_zero_crash_on_exception():
     ) as mock_scan:
         mock_scan.side_effect = RuntimeError("Database unreachable")
         await hibiscus_daily_poll_job()
+        assert mock_scan.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_paperless_depot_daily_poll_job_calls_service():
+    """Tests that paperless_depot_daily_poll_job calls PaperlessDepotService.scan_and_import."""
+    from data_recorder.services.paperless_depot_service import PaperlessDepotScanResult
+
+    with patch(
+        "data_recorder.services.paperless_depot_service.PaperlessDepotService.scan_and_import",
+        new_callable=AsyncMock,
+    ) as mock_scan:
+        mock_scan.return_value = PaperlessDepotScanResult(
+            scanned_docs=3,
+            relevant_docs=2,
+            applied_snapshots=1,
+            applied_deltas=1,
+            added_investments=1,
+            tagged_docs=2,
+            skipped_count=0,
+        )
+        await paperless_depot_daily_poll_job()
+        assert mock_scan.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_paperless_depot_daily_poll_job_zero_crash_on_exception():
+    """Tests that any unexpected exception in the paperless depot job is caught and does not crash."""
+    with patch(
+        "data_recorder.services.paperless_depot_service.PaperlessDepotService.scan_and_import",
+        new_callable=AsyncMock,
+    ) as mock_scan:
+        mock_scan.side_effect = RuntimeError("Paperless API unreachable")
+        await paperless_depot_daily_poll_job()
         assert mock_scan.call_count == 1
 
 

@@ -538,3 +538,151 @@ def test_create_security_duplicate_wkn_and_isin_handling(client: TestClient, db_
     assert "ISIN" in resp2.json()["detail"]
 
 
+def test_scan_paperless_depot_endpoint_success_and_dry_run(
+    client: TestClient, db_session: Session
+):
+    """Tests POST /api/finance/scan-paperless-depot with defaults and explicit dry_run/min_date."""
+    from data_recorder.services.paperless_depot_service import PaperlessDepotScanResult
+
+    live_result = PaperlessDepotScanResult(
+        scanned_docs=4,
+        relevant_docs=2,
+        applied_snapshots=1,
+        applied_deltas=1,
+        added_investments=1,
+        tagged_docs=2,
+        skipped_count=0,
+        details=[
+            {
+                "doc_id": 42,
+                "doc_type": "consors_snapshot",
+                "entry_key": "IE00B4L5Y983",
+                "identifier": "IE00B4L5Y983",
+                "wkn": "A0RPWH",
+                "datum": "2026-10-01",
+                "status": "applied",
+                "delta_anteile": None,
+                "bestand_anteile": 12.3456,
+                "invest_betrag": None,
+                "hinweis": None,
+            },
+            {
+                "doc_id": 43,
+                "doc_type": "scalable_tx",
+                "entry_key": "tx-1",
+                "identifier": "IE00B4L5Y983",
+                "wkn": "A0RPWH",
+                "datum": "2026-10-05",
+                "status": "applied",
+                "delta_anteile": 1.5,
+                "bestand_anteile": 13.8456,
+                "invest_betrag": 150.0,
+                "hinweis": None,
+            },
+        ],
+    )
+
+    with patch(
+        "data_recorder.services.paperless_depot_service.PaperlessDepotService.scan_and_import",
+        new_callable=AsyncMock,
+    ) as mock_scan:
+        mock_scan.return_value = live_result
+
+        # 1. Empty body -> defaults min_date=None, dry_run=False
+        resp = client.post("/api/finance/scan-paperless-depot")
+        assert resp.status_code == 200
+        mock_scan.assert_awaited_once_with(
+            session=db_session, min_date=None, dry_run=False
+        )
+        data = resp.json()
+        assert data["status"] == "ok"
+        assert "message" in data and data["message"]
+        assert data["scanned_docs"] == 4
+        assert data["relevant_docs"] == 2
+        assert data["applied_snapshots"] == 1
+        assert data["applied_deltas"] == 1
+        assert data["added_investments"] == 1
+        assert data["tagged_docs"] == 2
+        assert data["skipped_count"] == 0
+        assert len(data["details"]) == 2
+        assert data["details"][0]["doc_id"] == 42
+        assert data["details"][0]["doc_type"] == "consors_snapshot"
+        assert data["details"][0]["bestand_anteile"] == 12.3456
+        assert data["details"][1]["delta_anteile"] == 1.5
+        assert data["details"][1]["invest_betrag"] == 150.0
+
+        # 2. Explicit min_date and dry_run=True
+        mock_scan.reset_mock()
+        dry_result = PaperlessDepotScanResult(
+            scanned_docs=2,
+            relevant_docs=1,
+            applied_snapshots=0,
+            applied_deltas=1,
+            added_investments=0,
+            tagged_docs=0,
+            skipped_count=1,
+            details=[],
+        )
+        mock_scan.return_value = dry_result
+
+        resp_dry = client.post(
+            "/api/finance/scan-paperless-depot",
+            json={"min_date": "2026-10-01", "dry_run": True},
+        )
+        assert resp_dry.status_code == 200
+        mock_scan.assert_awaited_once_with(
+            session=db_session,
+            min_date=datetime.date(2026, 10, 1),
+            dry_run=True,
+        )
+        dry_data = resp_dry.json()
+        assert dry_data["status"] == "ok"
+        assert dry_data["scanned_docs"] == 2
+        assert dry_data["relevant_docs"] == 1
+        assert dry_data["applied_snapshots"] == 0
+        assert dry_data["applied_deltas"] == 1
+        assert dry_data["added_investments"] == 0
+        assert dry_data["tagged_docs"] == 0
+        assert dry_data["skipped_count"] == 1
+        assert dry_data["details"] == []
+
+
+def test_create_or_update_holding_sets_quelle_manual(
+    client: TestClient, db_session: Session
+):
+    """Tests that POST /api/finance/holdings sets quelle='manual' on both insert and update."""
+    etf = Etf(wkn="A0RPWH", name="MSCI World", aktiv=True)
+    db_session.add(etf)
+    db_session.commit()
+
+    # Seed an automated Paperless delta record
+    seeded = WknBestandDatum(
+        wkn_id=etf.id,
+        datum=datetime.date(2026, 10, 1),
+        anteile=Decimal("10.000000"),
+        quelle="paperless_delta",
+    )
+    db_session.add(seeded)
+    db_session.commit()
+
+    # 1. Update existing record via POST /api/finance/holdings -> quelle must become "manual"
+    upd_resp = client.post(
+        "/api/finance/holdings",
+        json={"wkn_id": etf.id, "datum": "2026-10-01", "anteile": 12.5},
+    )
+    assert upd_resp.status_code == 200
+    db_session.refresh(seeded)
+    assert seeded.anteile == Decimal("12.5")
+    assert seeded.quelle == "manual"
+
+    # 2. Insert new record via POST /api/finance/holdings -> quelle must be "manual"
+    ins_resp = client.post(
+        "/api/finance/holdings",
+        json={"wkn_id": etf.id, "datum": "2026-10-15", "anteile": 15.0},
+    )
+    assert ins_resp.status_code == 200
+    created_id = ins_resp.json()["id"]
+    created = db_session.get(WknBestandDatum, created_id)
+    assert created is not None
+    assert created.quelle == "manual"
+

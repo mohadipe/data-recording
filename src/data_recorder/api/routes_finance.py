@@ -13,6 +13,7 @@ from data_recorder.core.database import get_db_session
 from data_recorder.core.templates import templates
 from data_recorder.models.wertpapiere import Etf, WknBestandDatum, WknKursDatum
 from data_recorder.services.hibiscus_service import HibiscusService
+from data_recorder.services.paperless_depot_service import PaperlessDepotService
 from data_recorder.services.stock_price_service import StockPriceService
 
 logger = logging.getLogger(__name__)
@@ -174,6 +175,44 @@ class ScanHibiscusResponse(BaseModel):
     sparplaene_count: int
     dividenden_count: int
     details: list[HibiscusImportedItemResponse] = []
+
+
+class ScanPaperlessDepotRequest(BaseModel):
+    """Optional parameters for Paperless depot scan."""
+
+    min_date: datetime.date | None = None
+    dry_run: bool = False
+
+
+class PaperlessDepotItemResponse(BaseModel):
+    """Schema for a single Paperless depot scan detail item."""
+
+    doc_id: int
+    doc_type: str | None = None
+    entry_key: str | None = None
+    identifier: str | None = None
+    wkn: str | None = None
+    datum: str | None = None
+    status: str
+    delta_anteile: float | None = None
+    bestand_anteile: float | None = None
+    invest_betrag: float | None = None
+    hinweis: str | None = None
+
+
+class ScanPaperlessDepotResponse(BaseModel):
+    """Schema for Paperless depot scan response."""
+
+    status: str
+    message: str
+    scanned_docs: int
+    relevant_docs: int
+    applied_snapshots: int
+    applied_deltas: int
+    added_investments: int
+    tagged_docs: int
+    skipped_count: int
+    details: list[PaperlessDepotItemResponse] = []
 
 
 def get_wertpapiere_db():
@@ -558,6 +597,66 @@ async def scan_hibiscus(
     )
 
 
+@api_router.post(
+    "/scan-paperless-depot",
+    response_model=ScanPaperlessDepotResponse,
+    summary="Manueller Paperless-Depot-Scanner Trigger",
+    description=(
+        "Durchsucht Paperless-ngx nach Consorsbank- und Scalable-Capital-Dokumenten, "
+        "wendet Bestands-Snapshots sowie Anteils-Deltas an und verbucht Scalable-Einzelkäufe."
+    ),
+)
+async def scan_paperless_depot(
+    request: ScanPaperlessDepotRequest | None = None,
+    session_wp: Session = Depends(get_wertpapiere_db),
+) -> Any:
+    """Manuell ausgelöster Paperless-Depot-Scan für Bestände & Investments."""
+    service = PaperlessDepotService()
+    min_date = request.min_date if request else None
+    dry_run = request.dry_run if request else False
+
+    result = await service.scan_and_import(
+        session=session_wp,
+        min_date=min_date,
+        dry_run=dry_run,
+    )
+
+    items = [
+        PaperlessDepotItemResponse(
+            doc_id=d["doc_id"],
+            doc_type=d.get("doc_type"),
+            entry_key=d.get("entry_key"),
+            identifier=d.get("identifier"),
+            wkn=d.get("wkn"),
+            datum=d.get("datum"),
+            status=d["status"],
+            delta_anteile=d.get("delta_anteile"),
+            bestand_anteile=d.get("bestand_anteile"),
+            invest_betrag=d.get("invest_betrag"),
+            hinweis=d.get("hinweis"),
+        )
+        for d in result.details
+    ]
+
+    return ScanPaperlessDepotResponse(
+        status="ok",
+        message=(
+            f"{result.scanned_docs} Dokumente gescannt ({result.relevant_docs} relevant), "
+            f"{result.applied_snapshots} Snapshots, {result.applied_deltas} Deltas, "
+            f"{result.added_investments} Investments, {result.tagged_docs} getaggt, "
+            f"{result.skipped_count} übersprungen."
+        ),
+        scanned_docs=result.scanned_docs,
+        relevant_docs=result.relevant_docs,
+        applied_snapshots=result.applied_snapshots,
+        applied_deltas=result.applied_deltas,
+        added_investments=result.added_investments,
+        tagged_docs=result.tagged_docs,
+        skipped_count=result.skipped_count,
+        details=items,
+    )
+
+
 @api_router.get(
     "/holdings",
     response_model=list[HoldingItemResponse],
@@ -722,10 +821,12 @@ async def create_or_update_holding(
             wkn_id=request.wkn_id,
             datum=request.datum,
             anteile=request.anteile,
+            quelle="manual",
         )
         session.add(record)
     else:
         record.anteile = request.anteile
+        record.quelle = "manual"
 
     session.commit()
     session.refresh(record)

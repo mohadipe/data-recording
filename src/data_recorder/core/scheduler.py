@@ -7,6 +7,7 @@ from apscheduler.triggers.cron import CronTrigger
 from data_recorder.services.ebus_service import EbusService
 from data_recorder.services.hibiscus_service import HibiscusService
 from data_recorder.services.oil_price_service import OilPriceService
+from data_recorder.services.paperless_depot_service import PaperlessDepotService
 from data_recorder.services.stock_price_service import StockPriceService
 
 logger = logging.getLogger(__name__)
@@ -111,6 +112,31 @@ async def hibiscus_daily_poll_job() -> None:
         )
 
 
+async def paperless_depot_daily_poll_job() -> None:
+    """Täglicher Hintergrund-Job (06:30 Uhr) zum Scannen von Paperless-Depotdokumenten."""
+    logger.info("Starte täglichen Paperless-Depot-Scanner-Job...")
+    try:
+        service = PaperlessDepotService()
+        result = await service.scan_and_import()
+        logger.info(
+            "Paperless-Depot-Scanner-Job erfolgreich abgeschlossen: %d gescannt (%d relevant), "
+            "%d Snapshots, %d Deltas, %d Investments, %d getaggt, %d übersprungen.",
+            result.scanned_docs,
+            result.relevant_docs,
+            result.applied_snapshots,
+            result.applied_deltas,
+            result.added_investments,
+            result.tagged_docs,
+            result.skipped_count,
+        )
+    except Exception as exc:
+        logger.error(
+            "Unerwarteter Fehler im Paperless-Depot-Scanner-Job: %s. Scheduler läuft ungestört weiter.",
+            exc,
+            exc_info=True,
+        )
+
+
 def init_scheduler() -> AsyncIOScheduler:
     """Initializes and configures the APScheduler instance with all scheduled jobs."""
     global _scheduler
@@ -159,6 +185,17 @@ def init_scheduler() -> AsyncIOScheduler:
             trigger=CronTrigger(hour=6, minute=0),
             id="hibiscus_daily_poll",
             name="Täglicher Hibiscus-Kontoauszug-Scanner (06:00)",
+            replace_existing=True,
+            misfire_grace_time=3600,
+        )
+
+    # Register Paperless depot daily scanner job every day at 06:30
+    if _scheduler.get_job("paperless_depot_daily_poll") is None:
+        _scheduler.add_job(
+            paperless_depot_daily_poll_job,
+            trigger=CronTrigger(hour=6, minute=30),
+            id="paperless_depot_daily_poll",
+            name="Täglicher Paperless-Depot-Scanner (06:30)",
             replace_existing=True,
             misfire_grace_time=3600,
         )
