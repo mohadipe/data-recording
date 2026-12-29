@@ -72,7 +72,6 @@ class _SyncState:
     holding_rows: dict[tuple[int, date], WknBestandDatum]
     applied_deltas_by_wkn: dict[int, list[DeltaRecord]]
     recompute_wkn_ids: set[int] = field(default_factory=set)
-    invest_rows_this_run: dict[tuple[int, date], Decimal] = field(default_factory=dict)
     invest_orm_this_run: dict[tuple[int, date], WknInvestDatum] = field(default_factory=dict)
 
 
@@ -424,39 +423,37 @@ class PaperlessDepotService:
         state: _SyncState,
         result: PaperlessDepotScanResult,
         wkn_id: int,
-        entry: ParsedTransactionEntry,
+        datum: date,
+        betrag_eur: Decimal,
         *,
         dry_run: bool,
     ) -> tuple[str, Decimal | None, str | None]:
         """Records or sums a Scalable buy in `wkn_invest_datum` unless pre-existing."""
-        assert entry.betrag_eur is not None
-        invest_key = (wkn_id, entry.datum)
+        if betrag_eur <= Decimal("0"):
+            raise ValueError(f"Expected positive Scalable buy amount, got {betrag_eur}")
+        invest_key = (wkn_id, datum)
         if invest_key in state.preexisting_invest_keys:
-            result.skipped_count += 1
             return (
                 "skipped_duplicate_invest",
                 None,
                 "Bereits vorhandener Invest-Eintrag bleibt unveraendert.",
             )
 
-        state.invest_rows_this_run[invest_key] = (
-            state.invest_rows_this_run.get(invest_key, Decimal("0")) + entry.betrag_eur
-        )
         if not dry_run:
             existing_invest = state.invest_orm_this_run.get(invest_key)
             if existing_invest is None:
                 new_invest = WknInvestDatum(
                     wkn_id=wkn_id,
-                    datum=entry.datum,
-                    invest=entry.betrag_eur,
+                    datum=datum,
+                    invest=betrag_eur,
                 )
                 session.add(new_invest)
                 state.invest_orm_this_run[invest_key] = new_invest
             else:
-                existing_invest.invest += entry.betrag_eur
+                existing_invest.invest += betrag_eur
 
         result.added_investments += 1
-        return "applied", entry.betrag_eur, None
+        return "applied", betrag_eur, None
 
     def _apply_transactions(
         self,
@@ -495,7 +492,7 @@ class PaperlessDepotService:
                     status="skipped_unknown_security",
                     delta_anteile=entry.delta_anteile,
                     bestand_anteile=None,
-                    invest_betrag=entry.betrag_eur if scalable_buy else None,
+                    invest_betrag=None,
                     hinweis=f"Unbekanntes Wertpapier: {entry.identifier}",
                     dry_run=dry_run,
                 )
@@ -505,6 +502,26 @@ class PaperlessDepotService:
             anchor = _latest_anchor(wkn_holdings)
             if anchor is not None and entry.datum <= anchor[0]:
                 result.skipped_count += 1
+                anchor_invest: Decimal | None = None
+                anchor_hinweis = (
+                    f"Transaktion liegt auf oder vor Anker {anchor[0].isoformat()}."
+                )
+                if scalable_buy and entry.betrag_eur is not None:
+                    invest_status, anchor_invest, _ = self._record_scalable_investment(
+                        session,
+                        state,
+                        result,
+                        etf.id,
+                        entry.datum,
+                        entry.betrag_eur,
+                        dry_run=dry_run,
+                    )
+                    if invest_status == "applied":
+                        anchor_hinweis = "Bestand durch Anker geschützt; Investition gebucht"
+                    else:
+                        anchor_hinweis = (
+                            "Bestand durch Anker geschützt; Investition bereits vorhanden"
+                        )
                 self._record_entry(
                     session,
                     result,
@@ -517,8 +534,8 @@ class PaperlessDepotService:
                     status="skipped_before_anchor",
                     delta_anteile=entry.delta_anteile,
                     bestand_anteile=None,
-                    invest_betrag=entry.betrag_eur if scalable_buy else None,
-                    hinweis=f"Transaktion liegt auf oder vor Anker {anchor[0].isoformat()}.",
+                    invest_betrag=anchor_invest,
+                    hinweis=anchor_hinweis,
                     dry_run=dry_run,
                 )
                 continue
@@ -530,7 +547,7 @@ class PaperlessDepotService:
             new_balance = max(Decimal("0"), base_balance + entry.delta_anteile)
 
             if any(
-                d > entry.datum
+                d >= entry.datum
                 and quelle == "paperless_delta"
                 and (anchor is None or d > anchor[0])
                 for d, (_, quelle) in wkn_holdings.items()
@@ -554,15 +571,18 @@ class PaperlessDepotService:
             status = "applied"
             logged_invest: Decimal | None = None
             hinweis: str | None = None
-            if scalable_buy:
+            if scalable_buy and entry.betrag_eur is not None:
                 status, logged_invest, hinweis = self._record_scalable_investment(
                     session,
                     state,
                     result,
                     etf.id,
-                    entry,
+                    entry.datum,
+                    entry.betrag_eur,
                     dry_run=dry_run,
                 )
+                if status == "skipped_duplicate_invest":
+                    result.skipped_count += 1
 
             self._record_entry(
                 session,
@@ -685,7 +705,16 @@ class PaperlessDepotService:
             doc = await self.paperless_service.get_document(summary.id)
             if doc is None:
                 continue
-            parsed = classify_and_parse(doc.title, doc.content, doc.id)
+            try:
+                parsed = classify_and_parse(doc.title, doc.content, doc.id)
+            except (ValueError, ArithmeticError) as exc:
+                logger.warning(
+                    "Skipping Paperless document %d (%r) due to parse error: %s",
+                    doc.id,
+                    doc.title,
+                    exc,
+                )
+                continue
             if parsed.doc_type is None or (not parsed.snapshots and not parsed.transactions):
                 continue
 

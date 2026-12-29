@@ -429,3 +429,98 @@ def test_classify_and_parse_routes_and_rejects_irrelevant(
     assert result.doc_type == expected_type
     assert len(result.snapshots) == expected_snapshots
     assert len(result.transactions) == expected_txs
+
+
+def test_classify_and_parse_falls_through_on_snapshot_footer_mentions() -> None:
+    consors_content = (
+        f"{CONSORS_ORDER_BUY_FIXTURE}\n\n"
+        "Hinweis: Den aktuellen Bestand entnehmen Sie Ihrem Quartalsdepotauszug "
+        "oder Jahresdepotauszug."
+    )
+    consors_res = classify_and_parse(
+        "KAUF_A1XB5U_20261002", consors_content, doc_id=501
+    )
+    assert consors_res.doc_type == "consors_order"
+    assert consors_res.snapshots == []
+    assert len(consors_res.transactions) == 1
+    assert consors_res.transactions[0].identifier == "A1XB5U"
+    assert consors_res.transactions[0].delta_anteile == Decimal("7.17695")
+
+    consors_vormerkung_res = classify_and_parse(
+        "VORMERKUNG KAUF",
+        f"{CONSORS_ORDER_VORMERKUNG_FIXTURE}\nHinweis: siehe Quartalsdepotauszug.",
+        doc_id=502,
+    )
+    assert consors_vormerkung_res.doc_type is None
+    assert consors_vormerkung_res.transactions == []
+
+    scalable_content = (
+        f"{SCALABLE_KONTOAUSZUG_FIXTURE}\n\n"
+        "Hinweis: Einzelheiten zu Ihrem Depot finden Sie im Depotauszug."
+    )
+    scalable_res = classify_and_parse(
+        "Monatlicher Kontoauszug Broker Scalable Capital",
+        scalable_content,
+        doc_id=503,
+    )
+    assert scalable_res.doc_type == "scalable_tx"
+    assert scalable_res.snapshots == []
+    assert len(scalable_res.transactions) == 2
+
+    scalable_tagesgeld_res = classify_and_parse(
+        "Kontoauszug Tagesgeld Scalable Capital",
+        f"{SCALABLE_TAGESGELD_FIXTURE}\nHinweis: siehe Depotauszug.",
+        doc_id=504,
+    )
+    assert scalable_tagesgeld_res.doc_type is None
+    assert scalable_tagesgeld_res.transactions == []
+
+
+def test_parse_consors_depotauszug_ignores_labeled_wkn_outside_candidate_lines() -> None:
+    content = """
+Consorsbank
+Quartalsdepotauszug Wertpapiere per 30.09.2026
+Depotnummer: 0001234567
+
+ST 10,00000  MUSTER GLOBAL ETF  A1XB5U  LU1781541179
+ST 5,00000   MUSTER OHNE WKN
+Zeile eins ohne Kennung
+Zeile zwei ohne Kennung
+Zeile drei ohne Kennung
+WKN: ZZ9999
+ST 2,00000   MUSTER MIT HINWEIS
+Hinweis: Informationen zu WKN: YY8888 im Anhang
+""".strip()
+
+    entries = parse_consors_depotauszug(content, doc_id=505)
+    assert len(entries) == 1
+    assert entries[0].identifier == "A1XB5U"
+    assert entries[0].anteile == Decimal("10.00000")
+
+
+def test_parse_scalable_depotauszug_wrapped_integer_name_and_whole_share_stocks() -> None:
+    content = """
+Scalable Capital
+Depotauszug
+per 30.09.2026
+
+Bestand  Wertpapierbezeichnung
+12.5000 iShares Core S&P
+500 UCITS ETF
+IE00B5BMR087 IE
+4.2500 Muster NASDAQ
+100 Index ETF
+IE00B53SZB19 IE
+10 Muster Tech Corp
+US5949181045 US
+25 Muster Bank AG DE0005140008 DE
+""".strip()
+
+    entries = parse_scalable_depotauszug(content, doc_id=506)
+    by_isin = {entry.identifier: entry.anteile for entry in entries}
+    assert by_isin == {
+        "IE00B5BMR087": Decimal("12.5000"),
+        "IE00B53SZB19": Decimal("4.2500"),
+        "US5949181045": Decimal("10"),
+        "DE0005140008": Decimal("25"),
+    }

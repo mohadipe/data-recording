@@ -532,7 +532,7 @@ async def test_anchor_protection_ignores_tx_on_or_before_anchor_and_preserves_ma
 
     assert result.applied_snapshots == 1
     assert result.applied_deltas == 0
-    assert result.added_investments == 0
+    assert result.added_investments == 2
     assert result.skipped_count == 5
 
     # Manual row untouched
@@ -566,7 +566,14 @@ async def test_anchor_protection_ignores_tx_on_or_before_anchor_and_preserves_ma
     assert statuses[(304, date(2026, 9, 30))] == "applied"
     assert statuses[(305, date(2026, 9, 29))] == "skipped_before_anchor"
     assert statuses[(305, date(2026, 9, 30))] == "skipped_before_anchor"
-    assert db_session.execute(select(WknInvestDatum)).scalars().all() == []
+    # Scalable buys on/before anchor still record investments (holdings protected).
+    invests = db_session.execute(
+        select(WknInvestDatum).order_by(WknInvestDatum.datum)
+    ).scalars().all()
+    assert [(inv.wkn_id, inv.datum, inv.invest) for inv in invests] == [
+        (scalable_id, date(2026, 9, 29), Decimal("100.00")),
+        (scalable_id, date(2026, 9, 30), Decimal("50.00")),
+    ]
 
 
 async def test_retroactive_delta_recomputes_subsequent_deltas_and_clamps_zero(
@@ -818,6 +825,21 @@ async def test_unknown_security_skipped_and_logged(
                 "KAUF", "05.10.2026", "ORD-UNK", "ZZ9999", "XX0000000001", "1,00000", "50,00"
             ),
         ),
+        _make_doc(
+            703,
+            "Kontoauszug Broker Scalable Capital",
+            _scalable_kontoauszug(
+                [
+                    (
+                        "06.10.2026",
+                        "Kauf eines Finanzinstruments",
+                        "-75,00",
+                        "1,500000",
+                        "LU0000000099",
+                    )
+                ]
+            ),
+        ),
     ]
     fake = FakePaperlessService(docs)
     service = PaperlessDepotService(
@@ -828,16 +850,19 @@ async def test_unknown_security_skipped_and_logged(
     result = await service.scan_and_import(session=db_session)
     assert result.applied_snapshots == 0
     assert result.applied_deltas == 0
-    assert result.skipped_count == 2
+    assert result.added_investments == 0
+    assert result.skipped_count == 3
     assert db_session.execute(select(WknBestandDatum)).scalars().all() == []
+    assert db_session.execute(select(WknInvestDatum)).scalars().all() == []
 
     logs = db_session.execute(
         select(PaperlessImportLog).order_by(PaperlessImportLog.paperless_doc_id)
     ).scalars().all()
-    assert len(logs) == 2
+    assert len(logs) == 3
     assert all(log.status == "skipped_unknown_security" for log in logs)
     assert all(log.wkn_id is None for log in logs)
-    assert [log.identifier for log in logs] == ["GB00BLD4ZM24", "ZZ9999"]
+    assert all(log.invest_betrag is None for log in logs)
+    assert [log.identifier for log in logs] == ["GB00BLD4ZM24", "ZZ9999", "LU0000000099"]
 
 
 async def test_dry_run_leaves_db_and_paperless_untouched(
@@ -961,3 +986,238 @@ async def test_tagging_failure_preserves_db_commit_and_empty_tag_disables(
     assert fake_no_tag.get_or_create_tag_calls == []
     assert fake_no_tag.add_tag_calls == []
     assert len(db_session.execute(select(WknBestandDatum)).scalars().all()) == 3
+
+
+async def test_scalable_buy_before_anchor_records_invest_and_respects_existing(
+    db_session: Session,
+    sample_etfs: dict[str, Etf],
+) -> None:
+    etf_id = sample_etfs["A2PKXG"].id
+    db_session.add_all(
+        [
+            WknBestandDatum(
+                wkn_id=etf_id,
+                datum=date(2026, 9, 30),
+                anteile=Decimal("50.000000"),
+                quelle="paperless_snapshot",
+            ),
+            WknInvestDatum(
+                wkn_id=etf_id,
+                datum=date(2026, 9, 20),
+                invest=Decimal("400.00"),
+            ),
+        ]
+    )
+    db_session.commit()
+
+    docs = [
+        _make_doc(
+            910,
+            "Kontoauszug Broker Scalable Capital",
+            _scalable_kontoauszug(
+                [
+                    (
+                        "15.09.2026",
+                        "Kauf eines Finanzinstruments",
+                        "-150,00",
+                        "3,000000",
+                        "IE00BK5BQT80",
+                    ),
+                    (
+                        "20.09.2026",
+                        "Kauf eines Finanzinstruments",
+                        "-120,00",
+                        "2,500000",
+                        "IE00BK5BQT80",
+                    ),
+                ]
+            ),
+        ),
+        # Post-anchor late delta triggers recompute; before-anchor buys must not replay.
+        _make_doc(
+            911,
+            "Kontoauszug Broker Scalable Capital",
+            _scalable_kontoauszug(
+                [
+                    (
+                        "05.10.2026",
+                        "Kauf eines Finanzinstruments",
+                        "-50,00",
+                        "1,000000",
+                        "IE00BK5BQT80",
+                    )
+                ]
+            ),
+        ),
+    ]
+    fake = FakePaperlessService(docs)
+    service = PaperlessDepotService(
+        paperless_service=fake,  # type: ignore[arg-type]
+        min_date=date(2026, 9, 1),
+    )
+
+    result = await service.scan_and_import(session=db_session)
+    assert result.applied_snapshots == 0
+    assert result.applied_deltas == 1
+    assert result.added_investments == 2  # 15.09 before anchor + 05.10 after anchor
+    assert result.skipped_count == 2  # 15.09 and 20.09 counted once each
+
+    # Holdings only reflect anchor + post-anchor delta
+    holdings = db_session.execute(
+        select(WknBestandDatum)
+        .where(WknBestandDatum.wkn_id == etf_id)
+        .order_by(WknBestandDatum.datum)
+    ).scalars().all()
+    assert [(h.datum, h.anteile, h.quelle) for h in holdings] == [
+        (date(2026, 9, 30), Decimal("50"), "paperless_snapshot"),
+        (date(2026, 10, 5), Decimal("51"), "paperless_delta"),
+    ]
+
+    # 15.09 invested recorded, 20.09 pre-existing untouched, 05.10 recorded
+    invests = db_session.execute(
+        select(WknInvestDatum)
+        .where(WknInvestDatum.wkn_id == etf_id)
+        .order_by(WknInvestDatum.datum)
+    ).scalars().all()
+    assert [(inv.datum, inv.invest) for inv in invests] == [
+        (date(2026, 9, 15), Decimal("150.00")),
+        (date(2026, 9, 20), Decimal("400.00")),
+        (date(2026, 10, 5), Decimal("50.00")),
+    ]
+
+    logs = {
+        log.datum: log
+        for log in db_session.execute(select(PaperlessImportLog)).scalars().all()
+    }
+    assert logs[date(2026, 9, 15)].status == "skipped_before_anchor"
+    assert logs[date(2026, 9, 15)].bestand_anteile is None
+    assert logs[date(2026, 9, 15)].invest_betrag == Decimal("150.00")
+    assert logs[date(2026, 9, 15)].hinweis == (
+        "Bestand durch Anker geschützt; Investition gebucht"
+    )
+
+    assert logs[date(2026, 9, 20)].status == "skipped_before_anchor"
+    assert logs[date(2026, 9, 20)].bestand_anteile is None
+    assert logs[date(2026, 9, 20)].invest_betrag is None
+    assert logs[date(2026, 9, 20)].hinweis == (
+        "Bestand durch Anker geschützt; Investition bereits vorhanden"
+    )
+
+
+async def test_invalid_ocr_date_document_skipped_without_aborting_batch(
+    db_session: Session,
+    sample_etfs: dict[str, Etf],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    del sample_etfs
+    docs = [
+        _make_doc(
+            930,
+            "Quartalsdepotauszug Consorsbank OCR kaputt 1",
+            _consors_snapshot("31.02.2026", [("10,00000", "A1XB5U", "LU1781541179")]),
+        ),
+        _make_doc(
+            931,
+            "Depotauszug Scalable Capital OCR kaputt 2",
+            _scalable_snapshot("00.00.2026", [("5.0000", "IE00BK5BQT80")]),
+        ),
+        _make_doc(
+            932,
+            "Depotauszug Scalable Capital 30.09.2026",
+            _scalable_snapshot("30.09.2026", [("22.0000", "IE00BK5BQT80")]),
+        ),
+    ]
+    fake = FakePaperlessService(docs, tag_id=55)
+    service = PaperlessDepotService(
+        paperless_service=fake,  # type: ignore[arg-type]
+        min_date=date(2026, 1, 1),
+        processed_tag="DepotImportiert",
+    )
+
+    with caplog.at_level("WARNING"):
+        result = await service.scan_and_import(session=db_session)
+
+    assert result.scanned_docs == 3
+    assert result.relevant_docs == 1
+    assert result.applied_snapshots == 1
+    assert result.tagged_docs == 1
+    holdings = db_session.execute(select(WknBestandDatum)).scalars().all()
+    assert len(holdings) == 1
+    assert holdings[0].datum == date(2026, 9, 30)
+    assert holdings[0].anteile == Decimal("22")
+    assert "930" in caplog.text
+    assert "931" in caplog.text
+
+
+async def test_same_day_late_buy_before_clamped_sell_replays_canonically(
+    db_session: Session,
+    sample_etfs: dict[str, Etf],
+) -> None:
+    stock_id = sample_etfs["USCORP"].id
+    db_session.add_all(
+        [
+            WknBestandDatum(
+                wkn_id=stock_id,
+                datum=date(2026, 9, 30),
+                anteile=Decimal("4.000000"),
+                quelle="paperless_snapshot",
+            ),
+            # Existing sell on 2026-10-06 (doc 952) that clamped balance from 4 to 0.
+            WknBestandDatum(
+                wkn_id=stock_id,
+                datum=date(2026, 10, 6),
+                anteile=Decimal("0.000000"),
+                quelle="paperless_delta",
+            ),
+            PaperlessImportLog(
+                paperless_doc_id=952,
+                entry_key="scalable_tx:2026-10-06:US5949181045:-:10.000000:500.00:1",
+                doc_type="scalable_tx",
+                wkn_id=stock_id,
+                identifier="US5949181045",
+                datum=date(2026, 10, 6),
+                delta_anteile=Decimal("-10.000000"),
+                bestand_anteile=Decimal("0.000000"),
+                status="applied",
+            ),
+        ]
+    )
+    db_session.commit()
+
+    # Late same-day buy (doc 951 < doc 952) must replay BEFORE the sell:
+    # 4 + 10 = 14, then 14 - 10 = 4 (not 0 + 10 = 10).
+    docs = [
+        _make_doc(
+            951,
+            "Kontoauszug Broker Scalable Capital",
+            _scalable_kontoauszug(
+                [
+                    (
+                        "06.10.2026",
+                        "Kauf eines Finanzinstruments",
+                        "-500,00",
+                        "10,000000",
+                        "US5949181045",
+                    )
+                ]
+            ),
+        )
+    ]
+    fake = FakePaperlessService(docs)
+    service = PaperlessDepotService(
+        paperless_service=fake,  # type: ignore[arg-type]
+        min_date=date(2026, 9, 30),
+    )
+
+    result = await service.scan_and_import(session=db_session)
+    assert result.applied_deltas == 1
+    assert result.added_investments == 1
+
+    stock_row = db_session.execute(
+        select(WknBestandDatum).where(
+            WknBestandDatum.wkn_id == stock_id,
+            WknBestandDatum.datum == date(2026, 10, 6),
+        )
+    ).scalar_one()
+    assert stock_row.anteile == Decimal("4")
+    assert stock_row.quelle == "paperless_delta"

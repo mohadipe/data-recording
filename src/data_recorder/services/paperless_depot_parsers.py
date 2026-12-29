@@ -140,10 +140,6 @@ def _parse_german_date(raw: str) -> date:
 
 
 def _extract_consors_wkn_from_row(row_text: str) -> str | None:
-    label_match = _CONSORS_WKN_LABEL_RE.search(row_text)
-    if label_match:
-        return label_match.group(1).strip().upper()
-
     lines = row_text.splitlines()
     candidate_lines: list[str] = []
     if lines:
@@ -158,6 +154,10 @@ def _extract_consors_wkn_from_row(row_text: str) -> str | None:
         extra += 1
         if extra >= 3:
             break
+
+    label_match = _CONSORS_WKN_LABEL_RE.search("\n".join(candidate_lines))
+    if label_match:
+        return label_match.group(1).strip().upper()
 
     for line in candidate_lines:
         for token in _CONSORS_WKN_TOKEN_RE.findall(line):
@@ -452,8 +452,16 @@ def parse_scalable_depotauszug(content: str, doc_id: int) -> list[ParsedSnapshot
                 candidate_line = lines[lookahead].strip()
                 if not candidate_line:
                     break
-                if _SCALABLE_DEPOT_ROW_RE.match(lines[lookahead]):
-                    break
+                row_ahead = _SCALABLE_DEPOT_ROW_RE.match(lines[lookahead])
+                if row_ahead:
+                    ahead_qty_raw = row_ahead.group(1)
+                    ahead_rest = row_ahead.group(2)
+                    if (
+                        "." in ahead_qty_raw
+                        or "," in ahead_qty_raw
+                        or _ISIN_RE.search(ahead_rest)
+                    ):
+                        break
                 next_isin = _ISIN_RE.search(candidate_line)
                 if next_isin:
                     isin = next_isin.group(1).strip().upper()
@@ -497,7 +505,6 @@ def classify_and_parse(title: str, content: str, doc_id: int) -> ParsedDocumentR
                 snapshots=snapshots,
                 transactions=[],
             )
-        return ParsedDocumentResult()
 
     if (
         not has_vormerkung
@@ -522,7 +529,6 @@ def classify_and_parse(title: str, content: str, doc_id: int) -> ParsedDocumentR
                     snapshots=snapshots,
                     transactions=[],
                 )
-            return ParsedDocumentResult()
 
         if "kontoauszug" in combined_lower:
             txs = parse_scalable_kontoauszug(content, doc_id)
