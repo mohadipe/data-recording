@@ -99,6 +99,9 @@ class Settings(BaseSettings):
     PAPERLESS_API_TOKEN: str = ""
     PAPERLESS_TAG: str = "Zaehlerbeleg"
     PAPERLESS_DOCUMENT_TYPE: str = "Zaehlerbeleg"
+    PAPERLESS_FINANCE_MIN_DATE: str = "2026-09-30"
+    PAPERLESS_FINANCE_PROCESSED_TAG: str = "DepotImportiert"
+    PAPERLESS_SEARCH_MAX_PAGES: int = 20
     FAILED_UPLOADS_DIR: str = "data/failed_uploads"
     SHARED_UPLOADS_DIR: str = "data/shared_uploads"
 

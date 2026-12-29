@@ -68,6 +68,22 @@ def test_paperless_custom_env(monkeypatch):
     assert settings.PAPERLESS_API_TOKEN == "token_xyz"
 
 
+def test_paperless_depot_settings_defaults_and_env(monkeypatch):
+    settings = Settings()
+    assert settings.PAPERLESS_FINANCE_MIN_DATE == "2026-09-30"
+    assert settings.PAPERLESS_FINANCE_PROCESSED_TAG == "DepotImportiert"
+    assert settings.PAPERLESS_SEARCH_MAX_PAGES == 20
+
+    monkeypatch.setenv("PAPERLESS_FINANCE_MIN_DATE", "2026-01-01")
+    monkeypatch.setenv("PAPERLESS_FINANCE_PROCESSED_TAG", "")
+    monkeypatch.setenv("PAPERLESS_SEARCH_MAX_PAGES", "5")
+
+    custom = Settings()
+    assert custom.PAPERLESS_FINANCE_MIN_DATE == "2026-01-01"
+    assert custom.PAPERLESS_FINANCE_PROCESSED_TAG == ""
+    assert custom.PAPERLESS_SEARCH_MAX_PAGES == 5
+
+
 def test_heizoel_settings_defaults():
     settings = Settings()
     assert settings.HEIZOEL_PLZ == "90579"

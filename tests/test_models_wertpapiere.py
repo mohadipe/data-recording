@@ -3,10 +3,12 @@ from decimal import Decimal
 
 import pytest
 from sqlalchemy import create_engine, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
 from data_recorder.core.database import Base
+from data_recorder.models import PaperlessImportLog
 from data_recorder.models.wertpapiere import (
     Etf,
     HibiscusImportLog,
@@ -255,7 +257,7 @@ def test_wkn_bestand_datum_crud_and_relationship(db_session: Session):
     bestand = WknBestandDatum(
         wkn_id=etf.id,
         datum=datetime.date(2026, 9, 28),
-        anteile=Decimal("159.4321"),
+        anteile=Decimal("159.432156"),
     )
     db_session.add(bestand)
     db_session.commit()
@@ -264,21 +266,83 @@ def test_wkn_bestand_datum_crud_and_relationship(db_session: Session):
         select(WknBestandDatum).where(WknBestandDatum.wkn_id == etf.id)
     ).scalar_one()
     assert saved.id is not None
-    assert saved.anteile == Decimal("159.4321")
+    assert saved.anteile == Decimal("159.432156")
+    assert saved.quelle == "manual"
     assert saved.datum == datetime.date(2026, 9, 28)
     assert saved.erfasst_am is not None
     assert saved.etf.wkn == "A1T8FV"
     assert len(etf.bestand_daten) == 1
     assert etf.bestand_daten[0].id == saved.id
     assert repr(saved).startswith("<WknBestandDatum")
+    assert "quelle='manual'" in repr(saved)
 
     # Update
-    saved.anteile = Decimal("165.0000")
+    saved.anteile = Decimal("165.000000")
     db_session.commit()
-    assert db_session.get(WknBestandDatum, saved.id).anteile == Decimal("165.0000")
+    assert db_session.get(WknBestandDatum, saved.id).anteile == Decimal("165.000000")
 
     # Delete
     db_session.delete(saved)
     db_session.commit()
     assert db_session.get(WknBestandDatum, saved.id) is None
+
+
+def test_paperless_import_log_crud(db_session: Session):
+    etf = Etf(wkn="A1T8FV", isin="IE00B4L5Y983", name="iShares Core MSCI World")
+    db_session.add(etf)
+    db_session.commit()
+
+    log_entry = PaperlessImportLog(
+        paperless_doc_id=6379,
+        entry_key="scalable_tx:2026-10-05:IE00B4L5Y983:1",
+        doc_type="scalable_tx",
+        wkn_id=etf.id,
+        identifier="IE00B4L5Y983",
+        datum=datetime.date(2026, 10, 5),
+        delta_anteile=Decimal("8.269018"),
+        bestand_anteile=Decimal("167.701174"),
+        invest_betrag=Decimal("150.00"),
+        status="applied",
+        hinweis="Sparplan Kauf",
+    )
+    db_session.add(log_entry)
+    db_session.commit()
+
+    saved = db_session.execute(
+        select(PaperlessImportLog).where(PaperlessImportLog.paperless_doc_id == 6379)
+    ).scalar_one()
+    assert saved.id is not None
+    assert saved.paperless_doc_id == 6379
+    assert saved.entry_key == "scalable_tx:2026-10-05:IE00B4L5Y983:1"
+    assert saved.doc_type == "scalable_tx"
+    assert saved.wkn_id == etf.id
+    assert saved.identifier == "IE00B4L5Y983"
+    assert saved.datum == datetime.date(2026, 10, 5)
+    assert saved.delta_anteile == Decimal("8.269018")
+    assert saved.bestand_anteile == Decimal("167.701174")
+    assert saved.invest_betrag == Decimal("150.00")
+    assert saved.status == "applied"
+    assert saved.hinweis == "Sparplan Kauf"
+    assert saved.imported_at is not None
+    assert saved.etf is not None
+    assert saved.etf.wkn == "A1T8FV"
+    assert repr(saved).startswith("<PaperlessImportLog")
+
+    # Duplicate (paperless_doc_id, entry_key) must violate unique constraint
+    duplicate = PaperlessImportLog(
+        paperless_doc_id=6379,
+        entry_key="scalable_tx:2026-10-05:IE00B4L5Y983:1",
+        doc_type="scalable_tx",
+        datum=datetime.date(2026, 10, 5),
+        status="applied",
+    )
+    db_session.add(duplicate)
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+    db_session.rollback()
+
+    # Delete original
+    db_session.delete(saved)
+    db_session.commit()
+    assert db_session.get(PaperlessImportLog, saved.id) is None
 

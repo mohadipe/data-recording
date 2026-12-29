@@ -158,5 +158,22 @@ def test_migration_07_wertpapiere_depot_handelsplatz():
     assert "idx_etf_depot" in content
 
 
+def test_migration_08_paperless_depot_import():
+    migration_file = (
+        Path(__file__).parent.parent / "database" / "migrations" / "08_paperless_depot_import.sql"
+    )
+    assert migration_file.exists(), f"Migration file {migration_file} does not exist"
 
+    content = migration_file.read_text(encoding="utf-8").lower()
+    assert len(content) > 0
+    assert "use wertpapiere" in content
+    assert "alter table wertpapiere.wkn_bestand_datum" in content
+    assert "decimal(14, 6)" in content
+    assert "add column quelle varchar(30) not null default 'manual'" in content
+    assert "create table if not exists wertpapiere.paperless_import_log" in content
+    assert "uq_paperless_import_doc_entry" in content
+    assert "delta_anteile" in content
+    assert "bestand_anteile" in content
+    assert "invest_betrag" in content
+    assert "foreign key (wkn_id)" in content
 

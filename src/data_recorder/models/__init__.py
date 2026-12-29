@@ -10,6 +10,7 @@ from data_recorder.models.verbrauch import (
 from data_recorder.models.wertpapiere import (
     Etf,
     HibiscusImportLog,
+    PaperlessImportLog,
     WknBestandDatum,
     WknErtragDatum,
     WknInvestDatum,
@@ -26,6 +27,7 @@ __all__ = [
     "HibiscusUmsatz",
     "Messwert",
     "Messwerte",
+    "PaperlessImportLog",
     "WaermepumpeStundenwert",
     "WknBestandDatum",
     "WknErtragDatum",
